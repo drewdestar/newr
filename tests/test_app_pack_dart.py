@@ -34,6 +34,7 @@ from compiler.app_pack_dart import (
     TOOLCHAIN,
     _build_env,
     _find_tool,
+    _native_lib_glob,
     _require_dart,
     package_dart,
 )
@@ -162,10 +163,11 @@ class TestPackageDartDbTodo(unittest.TestCase):
     def test_db_program_bundle_runs(self):
         # todo.newr uses db.* on :memory:, so the emitter writes
         # a pubspec.yaml (sqlite3 3.9.0) and newr_rt.dart. The
-        # artifact is the bundle directory: bin/todo plus
-        # lib/libsqlite3.so (bin/todo.exe plus a sqlite3 DLL in
-        # lib/ on Windows), and the bundled binary runs from any
-        # directory and prints the expected output.
+        # artifact is the bundle directory: bin/todo plus the
+        # sqlite3 native library in lib/ (`libsqlite3.so` on
+        # Linux, a `.dylib` on macOS, a DLL on Windows), and the
+        # bundled binary runs from any directory and prints the
+        # expected output.
         if TOOLCHAIN["dart"] == "unknown":
             self.skipTest("dart is not installed on this VM")
         before = _staging_leftovers("todo-dart-")
@@ -200,11 +202,17 @@ class TestPackageDartDbTodo(unittest.TestCase):
                     "native library, or the binary fails at "
                     "runtime with no native asset")
             else:
-                lib = dist_dir / "lib" / "libsqlite3.so"
-                self.assertTrue(lib.is_file(),
-                                "the bundle must carry the sqlite3 "
-                                "native library, or the binary fails "
-                                "at runtime with no native asset")
+                # The native asset is a `.dylib` on macOS, a
+                # `.so` elsewhere; its file name is the
+                # package's, not ours, so accept any library
+                # with the platform's extension in lib/, the
+                # way the Windows branch accepts any DLL.
+                libs = sorted((dist_dir / "lib").glob(
+                    _native_lib_glob()))
+                self.assertTrue(
+                    libs, "the bundle must carry the sqlite3 "
+                    "native library, or the binary fails at "
+                    "runtime with no native asset")
             run = subprocess.run([str(binary)], capture_output=True,
                                  text=True, timeout=300, cwd="/")
             self.assertEqual(run.returncode, 0, run.stderr)
@@ -217,6 +225,35 @@ class TestPackageDartDbTodo(unittest.TestCase):
         self.assertEqual(after - before, set(),
                          "a successful package must remove its "
                          "staging dir")
+
+
+class TestNativeLibGlob(unittest.TestCase):
+    def test_windows_is_dll(self):
+        self.assertEqual(
+            _native_lib_glob(os_name="nt", platform="win32"),
+            "*.dll")
+
+    def test_macos_is_dylib(self):
+        # sqlite3 3.9.0 ships libsqlite3.arm64.macos.dylib on
+        # macOS (pub.dev hook docs); globbing "*.so" finds
+        # nothing there, so the packager wrongly reports a
+        # missing native library.
+        self.assertEqual(
+            _native_lib_glob(os_name="posix", platform="darwin"),
+            "*.dylib")
+
+    def test_linux_is_so(self):
+        self.assertEqual(
+            _native_lib_glob(os_name="posix", platform="linux"),
+            "*.so")
+
+    def test_defaults_follow_this_machine(self):
+        # No arguments: the glob for the machine running the
+        # tests. On this VM (Linux) that is "*.so".
+        self.assertEqual(
+            _native_lib_glob(), "*.dll" if os.name == "nt"
+            else "*.dylib" if sys.platform == "darwin"
+            else "*.so")
 
 
 class TestBuildEnv(unittest.TestCase):
