@@ -950,6 +950,26 @@ def run_conformance(target: str = "py", only: str | None = None) -> int:
                     continue
                 r = _run([DOTNET, str(dll)],
                          capture_output=True, text=True, cwd=d, env=env)
+                # Shut the build servers down before the temp dir
+                # is cleaned up: a lingering MSBuild/VBCSCompiler
+                # server keeps the temp dir as its working
+                # directory, and on Windows that makes the dir
+                # itself undeletable (WinError 32 naming the dir,
+                # no locked file inside; _report_locked found
+                # nothing). The hermetic flags above reduce server
+                # reuse but the servers still linger after the
+                # last build (orphaned MSBuild/VBCSCompiler/dotnet
+                # processes are alive at job cleanup in every
+                # failing run). Best-effort: a shutdown failure
+                # must not fail the program, the retry in _tempdir
+                # is the backstop.
+                try:
+                    subprocess.run(
+                        [DOTNET, "build-server", "shutdown"],
+                        capture_output=True, text=True, cwd=ROOT,
+                        env=env, timeout=30)
+                except Exception:
+                    pass
         last = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else ""
         if r.returncode != 0:
             print(f"FAIL {path.name}: exit {r.returncode}\n{r.stderr}")
