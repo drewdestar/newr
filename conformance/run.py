@@ -350,15 +350,33 @@ def bless(only: str | None = None, target: str = "py") -> int:
     return 0
 
 
-def _wait_listening(proc: subprocess.Popen, timeout: float = 10.0) -> str | None:
+#: How long the pair harness waits for the server's `listening`
+#: line. SPEC.md SS12.8 gives a single program 60s to run; a
+#: server that binds and prints must fit in the same budget. The
+#: old 10s was too tight: on macOS runners the pair server never
+#: printed in time on any of the seven targets (run 46225791795,
+#: 14 macOS jobs, all `exit None`), while the same servers print
+#: in under a second on Linux.
+_LISTEN_TIMEOUT = 60.0
+
+
+def _wait_listening(proc: subprocess.Popen,
+                    timeout: float = _LISTEN_TIMEOUT) -> str | None:
     """Read the server's stdout until its `listening on
     127.0.0.1:PORT` line (the first line it prints), and return
     the port. None when the line never arrives: the server exited
-    early, or the wait timed out (a runtime that does not flush
-    the line stalls here, which is a real bug, not a slow box)."""
+    early, or the wait timed out. Both pipes are drained: the
+    server's stderr is read on its own thread, so a server that
+    writes a lot to stderr cannot fill the pipe buffer and stall
+    before it prints (that deadlock looks exactly like a server
+    that never starts). On failure the diagnostics are printed
+    here (lines seen, stderr tail, whether the process is still
+    alive) so the next CI failure names its cause instead of
+    just saying the line never arrived."""
     lines: queue.Queue[str | None] = queue.Queue()
+    stderr_chunks: list[str] = []
 
-    def _read() -> None:
+    def _read_stdout() -> None:
         try:
             for line in proc.stdout:  # type: ignore[union-attr]
                 lines.put(line)
@@ -366,23 +384,45 @@ def _wait_listening(proc: subprocess.Popen, timeout: float = 10.0) -> str | None
             pass
         lines.put(None)  # EOF: the server exited
 
-    threading.Thread(target=_read, daemon=True).start()
+    def _read_stderr() -> None:
+        try:
+            while True:
+                chunk = proc.stderr.read(4096)  # type: ignore[union-attr]
+                if not chunk:
+                    break
+                stderr_chunks.append(chunk)
+        except Exception:  # noqa: BLE001 - reader thread, just end
+            pass
+
+    threading.Thread(target=_read_stdout, daemon=True).start()
+    threading.Thread(target=_read_stderr, daemon=True).start()
+    seen: list[str] = []
     deadline = time.monotonic() + timeout
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return None
+            break
         try:
             line = lines.get(timeout=remaining)
         except queue.Empty:
-            return None
+            break
         if line is None:
-            return None
+            break
+        seen.append(line)
         m = re.match(r"listening on 127\.0\.0\.1:(\d+)\s*$",
                      line.strip())
         if m:
             return m.group(1)
-        # Any other line before the listening line is ignored.
+    alive = proc.poll() is None
+    err_tail = "".join(stderr_chunks)[-500:]
+    print(f"listening wait failed after {timeout:.0f}s "
+          f"(server {'still running' if alive else 'exited'}"
+          + (f" exit {proc.poll()}" if not alive else "")
+          + f", {len(seen)} stdout line(s) seen"
+          + (f": {seen[:3]!r}" if seen else "")
+          + (f", stderr tail: {err_tail!r}" if err_tail else
+             ", stderr empty") + ")")
+    return None
 
 
 def _pair_cmds(target: str, server_dir: Path,
@@ -423,7 +463,7 @@ def _pair_cmds(target: str, server_dir: Path,
             # An http/json program: the crate needs cargo
             # (tiny_http, ureq, serde_json). Build FIRST and run
             # the binary directly: `cargo run` would compile
-            # inside the server start, and the 10s listening
+            # inside the server start, and the 60s listening
             # wait would expire while cargo is still building
             # (ring takes minutes on a cold cache). The [[bin]]
             # name is the program stem.
@@ -504,7 +544,7 @@ def _cargo_target_dir(program_dir: Path) -> Path:
 def _run_http_pair(target: str) -> int:
     """The http pair test (M8b): mod_http_server binds an
     ephemeral port and blocks forever, so the single-process loop
-    cannot run it. Start the server, wait up to 10s for its
+    cannot run it. Start the server, wait up to 60s for its
     `listening on 127.0.0.1:PORT` line, run mod_http_client with
     the port as argv[1], expect exit 0 with PASS as its last
     line, then kill the server. The server's exit code is never
@@ -547,12 +587,11 @@ def _run_http_pair(target: str) -> int:
         try:
             port = _wait_listening(proc)
             if port is None:
-                err = ""
-                if proc.poll() is not None:
-                    err = proc.stderr.read() if proc.stderr else ""
+                # _wait_listening already printed the diagnostics
+                # (lines seen, stderr tail, alive or exited).
                 print(f"FAIL {_PAIR_CLIENT}.newr (pair): server "
                       f"never printed its listening line "
-                      f"(exit {proc.poll()})\n{err}")
+                      f"(exit {proc.poll()})")
                 return 1
             try:
                 r = subprocess.run(
