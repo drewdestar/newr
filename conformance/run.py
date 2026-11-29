@@ -913,12 +913,12 @@ def run_conformance(target: str = "py", only: str | None = None) -> int:
                 # bin/Debug/net8.0/<stem>.dll (AssemblyName is the
                 # stem, TargetFramework net8.0).
                 b = subprocess.run(
-                    [DOTNET, "build", "--nologo", "--quiet",
+                    [DOTNET, "build", "--nologo", "-v", "q",
                      str(Path(d) / (path.stem + ".csproj"))],
                     capture_output=True, text=True, cwd=d, env=env)
                 if b.returncode != 0:
                     print(f"FAIL {path.name}: dotnet build exit "
-                          f"{b.returncode}\n{b.stderr}")
+                          f"{b.returncode}\n{b.stdout}{b.stderr}")
                     failures += 1
                     continue
                 dll = (Path(d) / "bin" / "Debug" / "net8.0"
