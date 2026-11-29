@@ -13,8 +13,9 @@ The dart artifact depends on whether the program uses `db.*`:
 - A db program (the emitter writes a `pubspec.yaml` with sqlite3
   3.9.0 when the program uses `db.*`) runs `dart pub get` first,
   then builds with `dart build cli -t <stem>.dart -o <dir>`. The
-  artifact is the bundle directory: `bin/<name>` plus
-  `lib/libsqlite3.so` next to it, copied into `dist_dir`, and
+  artifact is the bundle directory: `bin/<name>` plus the sqlite3
+  native library (`lib/libsqlite3.so`, `.dylib` on macOS, a DLL on
+  Windows) next to it, copied into `dist_dir`, and
   `package_dart` returns `dist_dir` itself (the js packager's
   rule for a directory artifact). The binary inside the bundle is
   renamed from the entry stem to the app name when they differ;
@@ -72,6 +73,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -210,7 +212,8 @@ def package_dart(*, app_name: str, emitted_dir: Path,
     `dist_dir/<name>`. A db program (a `pubspec.yaml` in
     `emitted_files`, sqlite3 3.9.0) runs `dart pub get` and then
     `dart build cli`, and returns `dist_dir` itself, which holds
-    the bundle (`bin/<name>` plus `lib/libsqlite3.so`); see the
+    the bundle (`bin/<name>` plus the sqlite3 native library);
+    see the
     module docstring for why `dart compile exe` cannot build a
     db program on this SDK. The staging dir is removed on
     success and kept on failure for diagnosis.
@@ -304,12 +307,31 @@ def _build_plain_binary(*, app_name: str, staging: Path,
     return dest
 
 
+def _native_lib_glob(*, os_name: str = os.name,
+                     platform: str = sys.platform) -> str:
+    """Glob for the sqlite3 native asset in the bundle's `lib/`
+    dir: a DLL on Windows, a `.dylib` on macOS, a `.so`
+    elsewhere. The Dart sqlite3 package ships the asset per
+    platform (`libsqlite3.arm64.macos.dylib` on macOS, per the
+    pub.dev hook docs), so globbing `.so` on macOS finds
+    nothing and the packager wrongly reports a missing native
+    library (dart emitter macos-latest: test_db_program_bundle_runs
+    on main). The parameters exist so tests can spell each
+    platform without mocking; callers pass nothing."""
+    if os_name == "nt":
+        return "*.dll"
+    if platform == "darwin":
+        return "*.dylib"
+    return "*.so"
+
+
 def _build_db_bundle(*, app_name: str, staging: Path,
                      main_file: str, dist_dir: Path) -> Path:
     """Build a db program (a `pubspec.yaml` is staged) with
     `dart pub get` plus `dart build cli` in the staging dir,
-    then install the bundle (`bin/<name>` plus `lib/*.so`) into
-    `dist_dir`. Returns `dist_dir` itself, the bundle root.
+    then install the bundle (`bin/<name>` plus the sqlite3
+    native library) into `dist_dir`. Returns `dist_dir` itself,
+    the bundle root.
 
     `dart compile exe` cannot build this program: it does not
     bundle the sqlite3 native asset on this SDK, and the binary
@@ -344,9 +366,9 @@ def _build_db_bundle(*, app_name: str, staging: Path,
             f"binary appeared at {built} (expected the bundle "
             f"binary named after the entry stem {stem!r}); "
             f"staging kept at {staging} for diagnosis")
-    # The sqlite3 native asset is a shared library on POSIX
-    # (`.so`) and a DLL on Windows.
-    lib_glob = "*.dll" if os.name == "nt" else "*.so"
+    # The sqlite3 native asset is a shared library whose
+    # extension is platform-specific (see _native_lib_glob).
+    lib_glob = _native_lib_glob()
     libs = sorted((bundle / "lib").glob(lib_glob)) if (
         bundle / "lib").is_dir() else []
     if not libs:
