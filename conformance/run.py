@@ -318,24 +318,34 @@ def _tempdir():
 
 def _report_locked(root: str) -> None:
     """Best-effort diagnosis for a tempdir cleanup that will not
-    die: try deleting each remaining file and list the ones that
-    refuse, so the CI log names the locked file instead of only
-    the directory. Never raises; the directory is temp garbage,
-    so a file deleted here is no loss."""
+    die: try deleting each remaining file and directory and list
+    the ones that refuse, so the CI log names the locked entry
+    instead of only the directory. A locked FILE means a process
+    still holds it open (e.g. a running app and its dll); a
+    locked DIRECTORY with no locked file inside means a process
+    has the directory as its working directory (e.g. a lingering
+    build server). Never raises; the directory is temp garbage,
+    so an entry deleted here is no loss."""
     locked: list[str] = []
     try:
-        for dirpath, _dirnames, filenames in os.walk(root):
+        for dirpath, dirnames, filenames in os.walk(root, topdown=False):
             for name in filenames:
                 p = os.path.join(dirpath, name)
                 try:
                     os.remove(p)
                 except OSError:
                     locked.append(p)
+            for name in dirnames:
+                p = os.path.join(dirpath, name)
+                try:
+                    os.rmdir(p)
+                except OSError:
+                    locked.append(p + "/")
     except OSError:
         pass
     if locked:
         print(f"tempdir cleanup failed: {len(locked)} locked "
-              f"file(s) under {root}:")
+              f"entr(ies) under {root}:")
         for p in locked[:20]:
             print(f"  locked: {p}")
 
@@ -912,10 +922,20 @@ def run_conformance(target: str = "py", only: str | None = None) -> int:
                 # timeout. The dll lands at
                 # bin/Debug/net8.0/<stem>.dll (AssemblyName is the
                 # stem, TargetFramework net8.0).
+                # The build runs with cwd=ROOT (paths are absolute,
+                # outputs land next to the csproj) and with node
+                # reuse + shared compilation off: a lingering
+                # MSBuild/VBCSCompiler server keeps the temp dir
+                # as its working directory, and on Windows that
+                # makes the dir itself undeletable (WinError 32
+                # naming the dir, no locked file inside). Hermetic
+                # builds cost a little speed and remove the lock.
+                env["MSBUILDDISABLENODEREUSE"] = "1"
                 b = subprocess.run(
                     [DOTNET, "build", "--nologo", "-v", "q",
+                     "-p:UseSharedCompilation=false",
                      str(Path(d) / (path.stem + ".csproj"))],
-                    capture_output=True, text=True, cwd=d, env=env)
+                    capture_output=True, text=True, cwd=ROOT, env=env)
                 if b.returncode != 0:
                     print(f"FAIL {path.name}: dotnet build exit "
                           f"{b.returncode}\n{b.stdout}{b.stderr}")
