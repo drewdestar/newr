@@ -280,6 +280,13 @@ _GOLDEN_DIR_BY_TARGET = {"py": GOLDEN_DIR, "js": GOLDEN_DIR_JS,
                          "dart": GOLDEN_DIR_DART}
 
 
+#: Cleanup retry window for _tempdir: 10 tries, 1s apart (10s
+#: total). A lingering build-server lock releases in a couple of
+#: seconds; a stuck one still fails loudly after the window.
+_TEMPDIR_TRIES = 10
+_TEMPDIR_DELAY = 1.0
+
+
 @contextlib.contextmanager
 def _tempdir():
     """tempfile.TemporaryDirectory whose cleanup retries on
@@ -289,22 +296,48 @@ def _tempdir():
     with WinError 32 (main run 46258457997, cs emitter windows:
     all 50 programs before set_ops passed, then the per-program
     temp dir cleanup died on the lock). POSIX lets you delete an
-    open file, so this only ever fires on Windows. After 5 tries
+    open file, so this only ever fires on Windows. After 10 tries
     the error is raised again, so a genuinely stuck lock still
-    fails loudly instead of being silently ignored. Yields the
+    fails loudly instead of being silently ignored; before raising,
+    _report_locked names the entries that would not die. Yields the
     directory path, like TemporaryDirectory."""
     d = tempfile.TemporaryDirectory()
     try:
         yield d.name
     finally:
-        for attempt in range(5):
+        for attempt in range(_TEMPDIR_TRIES):
             try:
                 d.cleanup()
                 break
             except PermissionError:
-                if attempt == 4:
+                if attempt == _TEMPDIR_TRIES - 1:
+                    _report_locked(d.name)
                     raise
-                time.sleep(0.5)
+                time.sleep(_TEMPDIR_DELAY)
+
+
+def _report_locked(root: str) -> None:
+    """Best-effort diagnosis for a tempdir cleanup that will not
+    die: try deleting each remaining file and list the ones that
+    refuse, so the CI log names the locked file instead of only
+    the directory. Never raises; the directory is temp garbage,
+    so a file deleted here is no loss."""
+    locked: list[str] = []
+    try:
+        for dirpath, _dirnames, filenames in os.walk(root):
+            for name in filenames:
+                p = os.path.join(dirpath, name)
+                try:
+                    os.remove(p)
+                except OSError:
+                    locked.append(p)
+    except OSError:
+        pass
+    if locked:
+        print(f"tempdir cleanup failed: {len(locked)} locked "
+              f"file(s) under {root}:")
+        for p in locked[:20]:
+            print(f"  locked: {p}")
 
 
 def _build_to_temp(source: Path, target: str = "py") -> dict[str, str]:
@@ -865,10 +898,38 @@ def run_conformance(target: str = "py", only: str | None = None) -> int:
                     return 0
                 env = dict(os.environ)
                 env["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1"
-                r = _run(
-                    [DOTNET, "run", "--project",
+                # Build FIRST and run the dll directly (M9, same
+                # pattern as the rs branch): `dotnet run` wraps
+                # the app in a CLI process, so a timeout kill (or
+                # any CLI kill) orphans the app host, which keeps
+                # the built dll locked and the per-program temp
+                # dir undeletable on Windows (WinError 32, cs
+                # emitter windows: set_ops on main run 46258457997
+                # and on both PR #8 runs, 50 programs ok first).
+                # Running `dotnet <dll>` makes the app host the
+                # direct child, so a kill is clean; the build is
+                # setup, not the program under test, so it has no
+                # timeout. The dll lands at
+                # bin/Debug/net8.0/<stem>.dll (AssemblyName is the
+                # stem, TargetFramework net8.0).
+                b = subprocess.run(
+                    [DOTNET, "build", "--nologo", "--quiet",
                      str(Path(d) / (path.stem + ".csproj"))],
                     capture_output=True, text=True, cwd=d, env=env)
+                if b.returncode != 0:
+                    print(f"FAIL {path.name}: dotnet build exit "
+                          f"{b.returncode}\n{b.stderr}")
+                    failures += 1
+                    continue
+                dll = (Path(d) / "bin" / "Debug" / "net8.0"
+                       / (path.stem + ".dll"))
+                if not dll.is_file():
+                    print(f"FAIL {path.name}: dotnet build exit 0 "
+                          f"but no dll appeared at {dll}")
+                    failures += 1
+                    continue
+                r = _run([DOTNET, str(dll)],
+                         capture_output=True, text=True, cwd=d, env=env)
         last = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else ""
         if r.returncode != 0:
             print(f"FAIL {path.name}: exit {r.returncode}\n{r.stderr}")

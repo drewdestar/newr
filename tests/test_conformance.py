@@ -103,12 +103,13 @@ class TestTempdir(unittest.TestCase):
                     raise PermissionError("locked")
 
         with mock.patch("tempfile.TemporaryDirectory",
-                        return_value=FlakyDir()):
+                        return_value=FlakyDir()), \
+                mock.patch("conformance.run._TEMPDIR_DELAY", 0):
             with _tempdir() as d:
                 self.assertEqual(d, "/tmp/fake-tempdir")
         self.assertEqual(len(calls), 3)
 
-    def test_gives_up_after_five_tries(self):
+    def test_gives_up_after_retries(self):
         # A genuinely stuck lock still fails loudly, not silently.
         class StuckDir:
             name = "/tmp/fake-tempdir"
@@ -117,7 +118,9 @@ class TestTempdir(unittest.TestCase):
                 raise PermissionError("locked")
 
         with mock.patch("tempfile.TemporaryDirectory",
-                        return_value=StuckDir()):
+                        return_value=StuckDir()), \
+                mock.patch("conformance.run._TEMPDIR_TRIES", 3), \
+                mock.patch("conformance.run._TEMPDIR_DELAY", 0):
             with self.assertRaises(PermissionError):
                 with _tempdir():
                     pass
