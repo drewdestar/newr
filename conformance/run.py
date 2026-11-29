@@ -22,6 +22,7 @@ keeps the golden header deterministic.
 """
 
 import argparse
+import contextlib
 import difflib
 import os
 import queue
@@ -279,6 +280,33 @@ _GOLDEN_DIR_BY_TARGET = {"py": GOLDEN_DIR, "js": GOLDEN_DIR_JS,
                          "dart": GOLDEN_DIR_DART}
 
 
+@contextlib.contextmanager
+def _tempdir():
+    """tempfile.TemporaryDirectory whose cleanup retries on
+    PermissionError: on Windows a just-exited `dotnet run` (or the
+    VBCSCompiler/MSBuild server it spawns, or an AV scan) can still
+    hold a build output open for a moment, and rmtree then fails
+    with WinError 32 (main run 46258457997, cs emitter windows:
+    all 50 programs before set_ops passed, then the per-program
+    temp dir cleanup died on the lock). POSIX lets you delete an
+    open file, so this only ever fires on Windows. After 5 tries
+    the error is raised again, so a genuinely stuck lock still
+    fails loudly instead of being silently ignored. Yields the
+    directory path, like TemporaryDirectory."""
+    d = tempfile.TemporaryDirectory()
+    try:
+        yield d.name
+    finally:
+        for attempt in range(5):
+            try:
+                d.cleanup()
+                break
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.5)
+
+
 def _build_to_temp(source: Path, target: str = "py") -> dict[str, str]:
     """Build a source into a temp dir; return {basename: text}.
 
@@ -287,7 +315,7 @@ def _build_to_temp(source: Path, target: str = "py") -> dict[str, str]:
     header is deterministic.
     """
     suffix = _SUFFIX[target]
-    with tempfile.TemporaryDirectory() as d:
+    with _tempdir() as d:
         out = Path(d) / (source.stem + suffix)
         r = subprocess.run(
             [sys.executable, str(LAUNCHER), "build", "--target", target,
@@ -563,8 +591,8 @@ def _run_http_pair(target: str) -> int:
     rt_src = _RT_SRC[target]
     rt_copy = _RT_COPY[target]
     rt_text = (ROOT / "compiler" / rt_src).read_text(encoding="utf-8")
-    with tempfile.TemporaryDirectory() as sd, \
-            tempfile.TemporaryDirectory() as cd:
+    with _tempdir() as sd, \
+            _tempdir() as cd:
         server_dir, client_dir = Path(sd), Path(cd)
         for name, text in server_files.items():
             (server_dir / name).write_text(text, encoding="utf-8")
@@ -681,7 +709,7 @@ def run_conformance(target: str = "py", only: str | None = None) -> int:
         files = _build_to_temp(Path(str(path.relative_to(ROOT))),
                                target=target)
         main = path.stem + suffix
-        with tempfile.TemporaryDirectory() as d:
+        with _tempdir() as d:
             for name, text in files.items():
                 (Path(d) / name).write_text(text, encoding="utf-8")
             rt = ROOT / "compiler" / rt_src

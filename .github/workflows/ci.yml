@@ -544,16 +544,21 @@ jobs:
       # DISCORD_TOKEN guard when no token is set: exit 1 with the
       # token message — that is the expected behaviour here, and it
       # proves the emitted bot got far enough to run its main().
+      # The Java classpath separator is OS-dependent (':' on POSIX,
+      # ';' on Windows): a ':'-joined JARS on Windows made javac
+      # see one bogus path, so the JDA packages were not found (55
+      # errors, main run 46258457997, java emitter windows). SEP is
+      # computed here so the same step works on every OS.
       - name: Build + run the examples (Java)
         shell: bash
-        env:
-          JARS: ${{ runner.temp }}/jars/jda.jar:${{ runner.temp }}/jars/sqlite-jdbc.jar:${{ runner.temp }}/jars/slf4j-api.jar:${{ runner.temp }}/jars/trove4j.jar
         run: |
+          SEP=':'; if [ "${{ runner.os }}" = Windows ]; then SEP=';'; fi
+          JARS="${{ runner.temp }}/jars/jda.jar${SEP}${{ runner.temp }}/jars/sqlite-jdbc.jar${SEP}${{ runner.temp }}/jars/slf4j-api.jar${SEP}${{ runner.temp }}/jars/trove4j.jar"
           python newr build --target java examples/hello.newr -o hello_out.java
           javac hello_out.java && java hello_out
           python newr build --target java examples/shop.newr -o shop_out.java
           javac -cp "$JARS" shop_out.java shop_items.java shop_out_deploy.java NewrRt.java
-          if { java -cp ".:$JARS" shop_out 2>&1 || true; } | grep -q DISCORD_TOKEN; then
+          if { java -cp ".${SEP}$JARS" shop_out 2>&1 || true; } | grep -q DISCORD_TOKEN; then
             echo "shop: token guard reached (expected, no token set)"
           else
             echo "::error::shop did not reach the DISCORD_TOKEN guard"
@@ -561,7 +566,7 @@ jobs:
           fi
           python newr build --target java examples/hello_bot.newr -o hello_bot_out.java
           javac -cp "$JARS" hello_bot_out.java hello_bot_out_deploy.java
-          if { java -cp ".:$JARS" hello_bot_out 2>&1 || true; } | grep -q DISCORD_TOKEN; then
+          if { java -cp ".${SEP}$JARS" hello_bot_out 2>&1 || true; } | grep -q DISCORD_TOKEN; then
             echo "hello_bot: token guard reached (expected, no token set)"
           else
             echo "::error::hello_bot did not reach the DISCORD_TOKEN guard"
@@ -569,7 +574,7 @@ jobs:
           fi
           python newr build --target java examples/showcase.newr -o showcase_out.java
           javac -cp "$JARS" showcase_out.java showcase_out_deploy.java
-          if { java -cp ".:$JARS" showcase_out 2>&1 || true; } | grep -q DISCORD_TOKEN; then
+          if { java -cp ".${SEP}$JARS" showcase_out 2>&1 || true; } | grep -q DISCORD_TOKEN; then
             echo "showcase: token guard reached (expected, no token set)"
           else
             echo "::error::showcase did not reach the DISCORD_TOKEN guard"

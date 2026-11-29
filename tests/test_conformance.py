@@ -16,8 +16,9 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from conformance.run import _wait_listening
+from conformance.run import _tempdir, _wait_listening
 
 
 def _fake_server(code: str) -> subprocess.Popen:
@@ -83,6 +84,43 @@ class TestWaitListening(unittest.TestCase):
         self.assertIsNone(_wait_listening(proc, timeout=5))
         proc.wait(timeout=5)
         Path(proc.args[1]).unlink(missing_ok=True)
+
+
+class TestTempdir(unittest.TestCase):
+    def test_retries_cleanup_on_permission_error(self):
+        # Windows race (main run 46258457997, cs emitter): a
+        # just-exited `dotnet run` can still hold a build output
+        # open, so the first cleanup(s) raise PermissionError.
+        # _tempdir must retry and succeed instead of failing the run.
+        calls = []
+
+        class FlakyDir:
+            name = "/tmp/fake-tempdir"
+
+            def cleanup(self):
+                calls.append(1)
+                if len(calls) <= 2:
+                    raise PermissionError("locked")
+
+        with mock.patch("tempfile.TemporaryDirectory",
+                        return_value=FlakyDir()):
+            with _tempdir() as d:
+                self.assertEqual(d, "/tmp/fake-tempdir")
+        self.assertEqual(len(calls), 3)
+
+    def test_gives_up_after_five_tries(self):
+        # A genuinely stuck lock still fails loudly, not silently.
+        class StuckDir:
+            name = "/tmp/fake-tempdir"
+
+            def cleanup(self):
+                raise PermissionError("locked")
+
+        with mock.patch("tempfile.TemporaryDirectory",
+                        return_value=StuckDir()):
+            with self.assertRaises(PermissionError):
+                with _tempdir():
+                    pass
 
 
 if __name__ == "__main__":
