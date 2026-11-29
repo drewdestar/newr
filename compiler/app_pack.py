@@ -411,11 +411,18 @@ def package_app(*, target: str, app_name: str, version: str,
             emitted_files=emitted_files, main_file=main_file,
             dist_dir=dist_dir)
         toolchain = dict(TOOLCHAIN)
+    elif target == "swift":
+        from .app_pack_swift import TOOLCHAIN, package_swift
+        artifact = package_swift(
+            app_name=app_name, emitted_dir=emitted_dir,
+            emitted_files=emitted_files, main_file=main_file,
+            dist_dir=dist_dir)
+        toolchain = dict(TOOLCHAIN)
     else:
         raise AppPackError(
             f"app packaging for target {target!r} is not "
             f"implemented; build without --app, or pick one of "
-            f"py, js, java, cs, rs, kt, dart")
+            f"py, js, java, cs, rs, kt, dart, swift")
     receipt = _build_receipt(
         app_name=app_name, version=version, target=target,
         manifest=manifest, artifact_name=artifact.name,

@@ -67,6 +67,7 @@ Warnings print but never fail the build.
 | `W1008` | Integer division in a float context |
 | `W1009` | Reply length cannot be verified |
 | `W1010` | Privileged intent declared |
+| `W1011` | Target runtime missing |
 
 ## Lexer - `E_*` family
 
