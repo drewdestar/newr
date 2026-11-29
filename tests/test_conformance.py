@@ -13,8 +13,80 @@ conformance/README.md).
 
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+
+from conformance.run import _wait_listening
+
+
+def _fake_server(code: str) -> subprocess.Popen:
+    """A throwaway server process for _wait_listening tests: the
+    code runs under this Python and must print
+    `listening on 127.0.0.1:<port>` when it is ready."""
+    tmp = tempfile.NamedTemporaryFile("w", suffix=".py",
+                                      delete=False, encoding="utf-8")
+    tmp.write(code)
+    tmp.close()
+    return subprocess.Popen([sys.executable, tmp.name],
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True)
+
+
+class TestWaitListening(unittest.TestCase):
+    def test_immediate_server_returns_port(self):
+        proc = _fake_server(
+            "print('listening on 127.0.0.1:45678', flush=True)\n"
+            "import time; time.sleep(30)\n")
+        try:
+            self.assertEqual(_wait_listening(proc), "45678")
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
+            Path(proc.args[1]).unlink(missing_ok=True)
+
+    def test_slow_server_prints_after_11s(self):
+        # The old 10s wait failed a server that needs 11s to
+        # print (the macOS CI pair failure: the server was still
+        # alive, the line just had not arrived yet). The 60s
+        # wait must accept it.
+        proc = _fake_server(
+            "import time; time.sleep(11)\n"
+            "print('listening on 127.0.0.1:45679', flush=True)\n"
+            "time.sleep(30)\n")
+        try:
+            self.assertEqual(_wait_listening(proc), "45679")
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
+            Path(proc.args[1]).unlink(missing_ok=True)
+
+    def test_chatty_stderr_server_does_not_deadlock(self):
+        # A server that writes more than the 64K stderr pipe
+        # buffer before printing must not stall the wait: the
+        # harness drains stderr on its own thread.
+        proc = _fake_server(
+            "import sys\n"
+            "sys.stderr.write('x' * 200000)\n"
+            "sys.stderr.flush()\n"
+            "print('listening on 127.0.0.1:45680', flush=True)\n"
+            "import time; time.sleep(30)\n")
+        try:
+            self.assertEqual(_wait_listening(proc), "45680")
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
+            Path(proc.args[1]).unlink(missing_ok=True)
+
+    def test_silent_server_returns_none(self):
+        proc = _fake_server("import sys; sys.exit(0)\n")
+        self.assertIsNone(_wait_listening(proc, timeout=5))
+        proc.wait(timeout=5)
+        Path(proc.args[1]).unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    unittest.main()
 
 ROOT = Path(__file__).resolve().parent.parent
 LAUNCHER = ROOT / "newr"
