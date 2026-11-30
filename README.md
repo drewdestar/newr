@@ -77,6 +77,8 @@ Numbers from the M6 verification (suite, conformance):
 
 ## Usage
 
+New to newr? Start with the [usage guide](docs/GUIDE.md).
+
 ```sh
 ./newr check <file.newr>                                # parse, resolve, check; writes nothing
 ./newr build --check <file.newr>                         # same checks; writes nothing
