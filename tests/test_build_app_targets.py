@@ -28,6 +28,7 @@ from compiler.app_pack import (
     package_app,
 )
 from compiler.init import PROJECT_VERSION
+from conformance.run import _tempdir
 
 ROOT = Path(__file__).resolve().parent.parent
 LAUNCHER = ROOT / "newr"
@@ -173,9 +174,17 @@ class TestBuildAppTargets(unittest.TestCase):
                 if not spec["available"]:
                     self.skipTest(f"toolchain for {target} "
                                   "is not installed")
-                with tempfile.TemporaryDirectory(
-                        prefix="test-build-app-",
-                        dir=str(SCRATCH_ROOT)) as d:
+                # The hello artifact is a just-built, just-run
+                # executable: on Windows its file can still be
+                # held open for a moment when the test ends
+                # (process teardown / AV scan), and a plain
+                # TemporaryDirectory fails the test on the first
+                # PermissionError (js-win run 46307804540:
+                # hello.exe locked at cleanup). _tempdir retries
+                # the cleanup instead, the same helper the
+                # conformance runner uses for this exact race.
+                with _tempdir(prefix="test-build-app-",
+                              dir=str(SCRATCH_ROOT)) as d:
                     work = Path(d)
                     prog = work / "hello.newr"
                     shutil.copyfile(ROOT / "examples" / "hello.newr",

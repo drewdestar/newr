@@ -11,13 +11,16 @@ same programs are run through every target (Gleam model, see
 conformance/README.md).
 """
 
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from conformance.run import _wait_listening
+from conformance.run import (_kill_avalonia_collector, _tempdir,
+                             _wait_listening)
 
 
 def _fake_server(code: str) -> subprocess.Popen:
@@ -83,6 +86,105 @@ class TestWaitListening(unittest.TestCase):
         self.assertIsNone(_wait_listening(proc, timeout=5))
         proc.wait(timeout=5)
         Path(proc.args[1]).unlink(missing_ok=True)
+
+
+class TestTempdir(unittest.TestCase):
+    def test_retries_cleanup_on_permission_error(self):
+        # Windows race (main run 46258457997, cs emitter): a
+        # just-exited `dotnet run` can still hold a build output
+        # open, so the first cleanup(s) raise PermissionError.
+        # _tempdir must retry and succeed instead of failing the run.
+        calls = []
+
+        class FlakyDir:
+            name = "/tmp/fake-tempdir"
+
+            def cleanup(self):
+                calls.append(1)
+                if len(calls) <= 2:
+                    raise PermissionError("locked")
+
+        with mock.patch("tempfile.TemporaryDirectory",
+                        return_value=FlakyDir()), \
+                mock.patch("conformance.run._TEMPDIR_DELAY", 0):
+            with _tempdir() as d:
+                self.assertEqual(d, "/tmp/fake-tempdir")
+        self.assertEqual(len(calls), 3)
+
+    def test_gives_up_after_retries(self):
+        # A genuinely stuck lock still fails loudly, not silently.
+        class StuckDir:
+            name = "/tmp/fake-tempdir"
+
+            def cleanup(self):
+                raise PermissionError("locked")
+
+        with mock.patch("tempfile.TemporaryDirectory",
+                        return_value=StuckDir()), \
+                mock.patch("conformance.run._TEMPDIR_TRIES", 3), \
+                mock.patch("conformance.run._TEMPDIR_DELAY", 0):
+            with self.assertRaises(PermissionError):
+                with _tempdir():
+                    pass
+
+    def test_forwards_prefix_and_dir(self):
+        # The app-pack hello test places its temp dir under
+        # ~/workspace (never /tmp); _tempdir must forward the
+        # placement args to TemporaryDirectory.
+        seen = {}
+
+        class FakeDir:
+            name = "/tmp/fake-tempdir"
+
+            def __init__(self, prefix=None, dir=None):
+                seen["prefix"] = prefix
+                seen["dir"] = dir
+
+            def cleanup(self):
+                pass
+
+        with mock.patch("tempfile.TemporaryDirectory", FakeDir):
+            with _tempdir(prefix="test-build-app-",
+                          dir="/tmp/x") as d:
+                self.assertEqual(d, "/tmp/fake-tempdir")
+        self.assertEqual(seen, {"prefix": "test-build-app-",
+                                "dir": "/tmp/x"})
+
+
+class TestKillAvaloniaCollector(unittest.TestCase):
+    def test_noop_off_windows(self):
+        # The Collector only exists on Windows; off Windows the
+        # helper must not shell out at all. Patch os.name so the
+        # test means the same on every runner: without the patch
+        # it passes on POSIX and runs for real (and fails) on the
+        # Windows runners, where os.name is "nt".
+        with mock.patch.object(os, "name", "posix"), \
+                mock.patch("subprocess.run") as run:
+            self.assertEqual(_kill_avalonia_collector(), 0)
+        run.assert_not_called()
+
+    def test_windows_kill_targets_the_collector(self):
+        # On Windows the helper asks powershell for the Collector
+        # by its full dll name and stops what it finds; the count
+        # it prints back is the return value.
+        result = mock.Mock(stdout="2\n", stderr="", returncode=0)
+        with mock.patch.object(os, "name", "nt"), \
+                mock.patch("subprocess.run",
+                           return_value=result) as run:
+            self.assertEqual(_kill_avalonia_collector(), 2)
+        cmd = run.call_args.args[0]
+        self.assertEqual(cmd[0], "powershell")
+        joined = " ".join(cmd)
+        # The name is regex-escaped in the -match pattern.
+        self.assertIn("Avalonia\\.BuildServices\\.Collector", joined)
+        self.assertIn("Stop-Process", joined)
+
+    def test_windows_kill_failure_is_best_effort(self):
+        # A powershell failure must not fail the run.
+        with mock.patch.object(os, "name", "nt"), \
+                mock.patch("subprocess.run",
+                           side_effect=OSError("no powershell")):
+            self.assertEqual(_kill_avalonia_collector(), 0)
 
 
 if __name__ == "__main__":

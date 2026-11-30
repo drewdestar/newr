@@ -22,6 +22,7 @@ keeps the golden header deterministic.
 """
 
 import argparse
+import contextlib
 import difflib
 import os
 import queue
@@ -279,6 +280,201 @@ _GOLDEN_DIR_BY_TARGET = {"py": GOLDEN_DIR, "js": GOLDEN_DIR_JS,
                          "dart": GOLDEN_DIR_DART}
 
 
+#: Cleanup retry window for _tempdir: 10 tries, 1s apart (10s
+#: total). A lingering build-server lock releases in a couple of
+#: seconds; a stuck one still fails loudly after the window.
+_TEMPDIR_TRIES = 10
+_TEMPDIR_DELAY = 1.0
+
+
+@contextlib.contextmanager
+def _tempdir(prefix=None, dir=None):
+    """tempfile.TemporaryDirectory whose cleanup retries on
+    PermissionError: on Windows a just-exited `dotnet run` (or the
+    VBCSCompiler/MSBuild server it spawns, or an AV scan) can still
+    hold a build output open for a moment, and rmtree then fails
+    with WinError 32 (main run 46258457997, cs emitter windows:
+    all 50 programs before set_ops passed, then the per-program
+    temp dir cleanup died on the lock). POSIX lets you delete an
+    open file, so this only ever fires on Windows. After 10 tries
+    the error is raised again, so a genuinely stuck lock still
+    fails loudly instead of being silently ignored; before raising,
+    _report_locked names the entries that would not die and the
+    dotnet-family processes still alive. `prefix`/`dir` are
+    forwarded to TemporaryDirectory (the app-pack tests place
+    their temp dirs under ~/workspace, never /tmp). Yields the
+    directory path, like TemporaryDirectory."""
+    d = tempfile.TemporaryDirectory(prefix=prefix, dir=dir)
+    try:
+        yield d.name
+    finally:
+        for attempt in range(_TEMPDIR_TRIES):
+            try:
+                d.cleanup()
+                break
+            except PermissionError:
+                if attempt == _TEMPDIR_TRIES - 1:
+                    _report_locked(d.name)
+                    raise
+                time.sleep(_TEMPDIR_DELAY)
+
+
+def _report_locked(root: str) -> None:
+    """Best-effort diagnosis for a tempdir cleanup that will not
+    die: list what is left in the directory, try deleting each
+    remaining file and directory and list the ones that refuse,
+    so the CI log names the locked entry instead of only the
+    directory. A locked FILE means a process still holds it open
+    (e.g. a running app and its dll); a locked DIRECTORY with no
+    locked file inside means a process has the directory as its
+    working directory (e.g. a lingering build server). Then dump
+    the dotnet-family processes still alive with their command
+    lines, so the next failure names the locker instead of
+    guessing at it (cs-win run 46307804540: mod_time's temp dir
+    refused rmdir after 10 retries with no locked file inside,
+    and the shutdown fixup did not fix it). Never raises; the
+    directory is temp garbage, so an entry deleted here is no
+    loss."""
+    try:
+        remaining = [os.path.join(dp, n)
+                     for dp, dns, fns in os.walk(root)
+                     for n in dns + fns]
+        print(f"tempdir cleanup failed: {len(remaining)} entr(ies) "
+              f"left under {root}:")
+        for p in remaining[:20]:
+            print(f"  remaining: {p}")
+    except OSError:
+        pass
+    locked: list[str] = []
+    try:
+        for dirpath, dirnames, filenames in os.walk(root, topdown=False):
+            for name in filenames:
+                p = os.path.join(dirpath, name)
+                try:
+                    os.remove(p)
+                except OSError:
+                    locked.append(p)
+            for name in dirnames:
+                p = os.path.join(dirpath, name)
+                try:
+                    os.rmdir(p)
+                except OSError:
+                    locked.append(p + "/")
+    except OSError:
+        pass
+    if locked:
+        print(f"tempdir cleanup failed: {len(locked)} locked "
+              f"entr(ies) under {root}:")
+        for p in locked[:20]:
+            print(f"  locked: {p}")
+    else:
+        print("tempdir cleanup failed: no locked file inside; "
+              "the directory itself is held (a process cwd).")
+    _dump_dotnet_processes()
+
+
+def _dump_dotnet_processes() -> None:
+    """Best-effort dump of the processes that could hold the
+    temp dir: the dotnet family (dotnet, VBCSCompiler, MSBuild)
+    with their full command lines, plus any process still alive
+    whose parent is this harness (an orphaned program or pair
+    server). Format-List, not Format-Table: the table truncated
+    the command line and hid CreationDate (run 46354584554 named
+    a suspect `dotnet exec ... avalonia.buildservices ...` but
+    not when it started or who spawned it). ParentProcessId +
+    CreationDate pin the locker to the build that spawned it.
+    Never raises; a missing tool just prints that the dump is
+    unavailable."""
+    try:
+        if os.name == "nt":
+            ps = ("Get-CimInstance Win32_Process | Where-Object "
+                  "{ $_.Name -match '^(dotnet|VBCSCompiler|MSBuild)"
+                  "\\.exe$' -or $_.ParentProcessId -eq "
+                  f"{os.getpid()} }} | Select-Object ProcessId, "
+                  "ParentProcessId, Name, CommandLine, "
+                  "CreationDate, ExecutablePath | Format-List | "
+                  "Out-String -Width 1000")
+            r = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", ps],
+                capture_output=True, text=True, timeout=20)
+            out = (r.stdout or "").strip()
+            print("processes that could hold the temp dir:\n"
+                  + (out if out else "  (none)"))
+        else:
+            r = subprocess.run(["ps", "-eo", "pid,ppid,etime,args"],
+                               capture_output=True, text=True,
+                               timeout=20)
+            me = str(os.getpid())
+            lines = []
+            for ln in (r.stdout or "").splitlines():
+                parts = ln.split()
+                if len(parts) < 2:
+                    continue
+                if (any(k in ln.lower() for k in
+                        ("dotnet", "vbcscompiler", "msbuild"))
+                        or parts[1] == me):
+                    lines.append(ln)
+            print("processes that could hold the temp dir:")
+            for ln in lines[:20]:
+                print("  " + ln.strip())
+            if not lines:
+                print("  (none)")
+    except Exception as exc:  # noqa: BLE001 - diagnostic only
+        print(f"dotnet process dump unavailable: {exc}")
+
+
+#: PowerShell that kills the Avalonia build-services Collector:
+#: `dotnet exec ... Avalonia.BuildServices.Collector.dll` is
+#: spawned by MSBuild when a project references Avalonia (every
+#: `ui.*` program gets the Avalonia PackageReferences), and it
+#: stays alive after the build with the project directory as its
+#: working directory, so the per-program temp dir cannot be
+#: deleted on Windows (WinError 32, no locked file inside).
+#: `dotnet build-server shutdown` does not kill it: it is not a
+#: build server. Killing it after the build is safe: the build
+#: already finished, and the next ui build respawns it. The
+#: command prints the number of processes killed.
+_AVALONIA_COLLECTOR_PS = (
+    "$procs = Get-CimInstance Win32_Process | Where-Object "
+    "{ $_.CommandLine -match 'Avalonia\\.BuildServices\\.Collector' }; "
+    "$procs | ForEach-Object { Stop-Process -Id $_.ProcessId -Force "
+    "-ErrorAction SilentlyContinue }; @($procs).Count")
+
+
+def _kill_avalonia_collector() -> int:
+    """Kill the Avalonia BuildServices Collector, if one is alive.
+
+    The locker behind the cs-win tempdir failure (run 46362642880,
+    job 141661051020): the first `ui.*` program after mod_time
+    (mod_ui_button) pulls Avalonia at build time, MSBuild spawns
+    the Collector at 06:16:03 UTC, the conformance run crashes at
+    06:16:20 UTC deleting that program's temp dir, and the dump
+    shows the Collector as the only dotnet-family process still
+    alive (parent MSBuild node already dead). Windows-only: POSIX
+    lets you delete a directory that is a process cwd, so this
+    never fires there. Best-effort, never raises; returns how
+    many Collector processes were killed (0 when none was alive).
+    """
+    if os.name != "nt":
+        return 0
+    try:
+        r = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             _AVALONIA_COLLECTOR_PS],
+            capture_output=True, text=True, timeout=30)
+        try:
+            killed = int((r.stdout or "").strip())
+        except ValueError:
+            killed = 0
+        if killed:
+            print(f"killed {killed} Avalonia BuildServices "
+                  f"Collector process(es)")
+        return killed
+    except Exception as exc:  # noqa: BLE001 - best-effort cleanup
+        print(f"Avalonia Collector kill failed: {exc}")
+        return 0
+
+
 def _build_to_temp(source: Path, target: str = "py") -> dict[str, str]:
     """Build a source into a temp dir; return {basename: text}.
 
@@ -287,7 +483,7 @@ def _build_to_temp(source: Path, target: str = "py") -> dict[str, str]:
     header is deterministic.
     """
     suffix = _SUFFIX[target]
-    with tempfile.TemporaryDirectory() as d:
+    with _tempdir() as d:
         out = Path(d) / (source.stem + suffix)
         r = subprocess.run(
             [sys.executable, str(LAUNCHER), "build", "--target", target,
@@ -563,8 +759,8 @@ def _run_http_pair(target: str) -> int:
     rt_src = _RT_SRC[target]
     rt_copy = _RT_COPY[target]
     rt_text = (ROOT / "compiler" / rt_src).read_text(encoding="utf-8")
-    with tempfile.TemporaryDirectory() as sd, \
-            tempfile.TemporaryDirectory() as cd:
+    with _tempdir() as sd, \
+            _tempdir() as cd:
         server_dir, client_dir = Path(sd), Path(cd)
         for name, text in server_files.items():
             (server_dir / name).write_text(text, encoding="utf-8")
@@ -681,7 +877,7 @@ def run_conformance(target: str = "py", only: str | None = None) -> int:
         files = _build_to_temp(Path(str(path.relative_to(ROOT))),
                                target=target)
         main = path.stem + suffix
-        with tempfile.TemporaryDirectory() as d:
+        with _tempdir() as d:
             for name, text in files.items():
                 (Path(d) / name).write_text(text, encoding="utf-8")
             rt = ROOT / "compiler" / rt_src
@@ -837,10 +1033,85 @@ def run_conformance(target: str = "py", only: str | None = None) -> int:
                     return 0
                 env = dict(os.environ)
                 env["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1"
-                r = _run(
-                    [DOTNET, "run", "--project",
+                # Build FIRST and run the dll directly (M9, same
+                # pattern as the rs branch): `dotnet run` wraps
+                # the app in a CLI process, so a timeout kill (or
+                # any CLI kill) orphans the app host, which keeps
+                # the built dll locked and the per-program temp
+                # dir undeletable on Windows (WinError 32, cs
+                # emitter windows: set_ops on main run 46258457997
+                # and on both PR #8 runs, 50 programs ok first).
+                # Running `dotnet <dll>` makes the app host the
+                # direct child, so a kill is clean; the build is
+                # setup, not the program under test, so it has no
+                # timeout. The dll lands at
+                # bin/Debug/net8.0/<stem>.dll (AssemblyName is the
+                # stem, TargetFramework net8.0).
+                # The build runs with cwd=ROOT (paths are absolute,
+                # outputs land next to the csproj) and with node
+                # reuse + shared compilation off: a lingering
+                # MSBuild/VBCSCompiler server keeps the temp dir
+                # as its working directory, and on Windows that
+                # makes the dir itself undeletable (WinError 32
+                # naming the dir, no locked file inside). Hermetic
+                # builds cost a little speed and remove the lock.
+                env["MSBUILDDISABLENODEREUSE"] = "1"
+                b = subprocess.run(
+                    [DOTNET, "build", "--nologo", "-v", "q",
+                     "-p:UseSharedCompilation=false",
                      str(Path(d) / (path.stem + ".csproj"))],
-                    capture_output=True, text=True, cwd=d, env=env)
+                    capture_output=True, text=True, cwd=ROOT, env=env)
+                # Kill the Avalonia Collector the build may have
+                # spawned (a `ui.*` program pulls Avalonia, and
+                # MSBuild starts the Collector, which stays alive
+                # holding the project dir and makes this temp dir
+                # undeletable on Windows). It runs before the
+                # returncode check so a failed build is cleaned
+                # up too; the run below is `dotnet <dll>`, no
+                # MSBuild, so nothing respawns it before cleanup.
+                _kill_avalonia_collector()
+                if b.returncode != 0:
+                    print(f"FAIL {path.name}: dotnet build exit "
+                          f"{b.returncode}\n{b.stdout}{b.stderr}")
+                    failures += 1
+                    continue
+                dll = (Path(d) / "bin" / "Debug" / "net8.0"
+                       / (path.stem + ".dll"))
+                if not dll.is_file():
+                    print(f"FAIL {path.name}: dotnet build exit 0 "
+                          f"but no dll appeared at {dll}")
+                    failures += 1
+                    continue
+                r = _run([DOTNET, str(dll)],
+                         capture_output=True, text=True, cwd=d, env=env)
+                # Shut the build servers down before the temp dir
+                # is cleaned up: a lingering MSBuild/VBCSCompiler
+                # server keeps the temp dir as its working
+                # directory, and on Windows that makes the dir
+                # itself undeletable (WinError 32 naming the dir,
+                # no locked file inside; _report_locked found
+                # nothing). The hermetic flags above reduce server
+                # reuse but the servers still linger after the
+                # last build (orphaned MSBuild/VBCSCompiler/dotnet
+                # processes are alive at job cleanup in every
+                # failing run). Best-effort: a shutdown failure
+                # must not fail the program, the retry in _tempdir
+                # is the backstop. A non-zero shutdown is printed:
+                # a silent failure here used to hide that the
+                # servers were never shut down at all (cs-win run
+                # 46307804540 failed the same way with the fixup
+                # in place, so the shutdown result must be visible).
+                try:
+                    s = subprocess.run(
+                        [DOTNET, "build-server", "shutdown"],
+                        capture_output=True, text=True, cwd=ROOT,
+                        env=env, timeout=30)
+                    if s.returncode != 0:
+                        print(f"dotnet build-server shutdown exit "
+                              f"{s.returncode}: "
+                              f"{(s.stdout + s.stderr).strip()[:500]}")
+                except Exception as exc:
+                    print(f"dotnet build-server shutdown failed: {exc}")
         last = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else ""
         if r.returncode != 0:
             print(f"FAIL {path.name}: exit {r.returncode}\n{r.stderr}")
