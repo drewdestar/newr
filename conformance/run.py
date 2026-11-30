@@ -288,7 +288,7 @@ _TEMPDIR_DELAY = 1.0
 
 
 @contextlib.contextmanager
-def _tempdir():
+def _tempdir(prefix=None, dir=None):
     """tempfile.TemporaryDirectory whose cleanup retries on
     PermissionError: on Windows a just-exited `dotnet run` (or the
     VBCSCompiler/MSBuild server it spawns, or an AV scan) can still
@@ -299,9 +299,12 @@ def _tempdir():
     open file, so this only ever fires on Windows. After 10 tries
     the error is raised again, so a genuinely stuck lock still
     fails loudly instead of being silently ignored; before raising,
-    _report_locked names the entries that would not die. Yields the
+    _report_locked names the entries that would not die and the
+    dotnet-family processes still alive. `prefix`/`dir` are
+    forwarded to TemporaryDirectory (the app-pack tests place
+    their temp dirs under ~/workspace, never /tmp). Yields the
     directory path, like TemporaryDirectory."""
-    d = tempfile.TemporaryDirectory()
+    d = tempfile.TemporaryDirectory(prefix=prefix, dir=dir)
     try:
         yield d.name
     finally:
@@ -318,14 +321,30 @@ def _tempdir():
 
 def _report_locked(root: str) -> None:
     """Best-effort diagnosis for a tempdir cleanup that will not
-    die: try deleting each remaining file and directory and list
-    the ones that refuse, so the CI log names the locked entry
-    instead of only the directory. A locked FILE means a process
-    still holds it open (e.g. a running app and its dll); a
-    locked DIRECTORY with no locked file inside means a process
-    has the directory as its working directory (e.g. a lingering
-    build server). Never raises; the directory is temp garbage,
-    so an entry deleted here is no loss."""
+    die: list what is left in the directory, try deleting each
+    remaining file and directory and list the ones that refuse,
+    so the CI log names the locked entry instead of only the
+    directory. A locked FILE means a process still holds it open
+    (e.g. a running app and its dll); a locked DIRECTORY with no
+    locked file inside means a process has the directory as its
+    working directory (e.g. a lingering build server). Then dump
+    the dotnet-family processes still alive with their command
+    lines, so the next failure names the locker instead of
+    guessing at it (cs-win run 46307804540: mod_time's temp dir
+    refused rmdir after 10 retries with no locked file inside,
+    and the shutdown fixup did not fix it). Never raises; the
+    directory is temp garbage, so an entry deleted here is no
+    loss."""
+    try:
+        remaining = [os.path.join(dp, n)
+                     for dp, dns, fns in os.walk(root)
+                     for n in dns + fns]
+        print(f"tempdir cleanup failed: {len(remaining)} entr(ies) "
+              f"left under {root}:")
+        for p in remaining[:20]:
+            print(f"  remaining: {p}")
+    except OSError:
+        pass
     locked: list[str] = []
     try:
         for dirpath, dirnames, filenames in os.walk(root, topdown=False):
@@ -348,6 +367,45 @@ def _report_locked(root: str) -> None:
               f"entr(ies) under {root}:")
         for p in locked[:20]:
             print(f"  locked: {p}")
+    else:
+        print("tempdir cleanup failed: no locked file inside; "
+              "the directory itself is held (a process cwd).")
+    _dump_dotnet_processes()
+
+
+def _dump_dotnet_processes() -> None:
+    """Best-effort dump of the dotnet-family processes still
+    alive (dotnet, VBCSCompiler, MSBuild) with their command
+    lines, so a stuck tempdir cleanup names its locker. Never
+    raises; a missing tool just prints that the dump is
+    unavailable."""
+    try:
+        if os.name == "nt":
+            ps = ("Get-CimInstance Win32_Process | Where-Object "
+                  "{ $_.Name -match '^(dotnet|VBCSCompiler|MSBuild)"
+                  "\\.exe$' } | Select-Object ProcessId, Name, "
+                  "CommandLine, CreationDate | Format-Table "
+                  "-AutoSize | Out-String -Width 250")
+            r = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", ps],
+                capture_output=True, text=True, timeout=20)
+            out = (r.stdout or "").strip()
+            print("dotnet processes still alive:\n"
+                  + (out if out else "  (none)"))
+        else:
+            r = subprocess.run(["ps", "-eo", "pid,etime,args"],
+                               capture_output=True, text=True,
+                               timeout=20)
+            lines = [ln for ln in (r.stdout or "").splitlines()
+                     if any(k in ln.lower() for k in
+                            ("dotnet", "vbcscompiler", "msbuild"))]
+            print("dotnet processes still alive:")
+            for ln in lines[:20]:
+                print("  " + ln.strip())
+            if not lines:
+                print("  (none)")
+    except Exception as exc:  # noqa: BLE001 - diagnostic only
+        print(f"dotnet process dump unavailable: {exc}")
 
 
 def _build_to_temp(source: Path, target: str = "py") -> dict[str, str]:
@@ -962,14 +1020,22 @@ def run_conformance(target: str = "py", only: str | None = None) -> int:
                 # processes are alive at job cleanup in every
                 # failing run). Best-effort: a shutdown failure
                 # must not fail the program, the retry in _tempdir
-                # is the backstop.
+                # is the backstop. A non-zero shutdown is printed:
+                # a silent failure here used to hide that the
+                # servers were never shut down at all (cs-win run
+                # 46307804540 failed the same way with the fixup
+                # in place, so the shutdown result must be visible).
                 try:
-                    subprocess.run(
+                    s = subprocess.run(
                         [DOTNET, "build-server", "shutdown"],
                         capture_output=True, text=True, cwd=ROOT,
                         env=env, timeout=30)
-                except Exception:
-                    pass
+                    if s.returncode != 0:
+                        print(f"dotnet build-server shutdown exit "
+                              f"{s.returncode}: "
+                              f"{(s.stdout + s.stderr).strip()[:500]}")
+                except Exception as exc:
+                    print(f"dotnet build-server shutdown failed: {exc}")
         last = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else ""
         if r.returncode != 0:
             print(f"FAIL {path.name}: exit {r.returncode}\n{r.stderr}")

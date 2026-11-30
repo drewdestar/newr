@@ -125,6 +125,29 @@ class TestTempdir(unittest.TestCase):
                 with _tempdir():
                     pass
 
+    def test_forwards_prefix_and_dir(self):
+        # The app-pack hello test places its temp dir under
+        # ~/workspace (never /tmp); _tempdir must forward the
+        # placement args to TemporaryDirectory.
+        seen = {}
+
+        class FakeDir:
+            name = "/tmp/fake-tempdir"
+
+            def __init__(self, prefix=None, dir=None):
+                seen["prefix"] = prefix
+                seen["dir"] = dir
+
+            def cleanup(self):
+                pass
+
+        with mock.patch("tempfile.TemporaryDirectory", FakeDir):
+            with _tempdir(prefix="test-build-app-",
+                          dir="/tmp/x") as d:
+                self.assertEqual(d, "/tmp/fake-tempdir")
+        self.assertEqual(seen, {"prefix": "test-build-app-",
+                                "dir": "/tmp/x"})
+
 
 if __name__ == "__main__":
     unittest.main()
