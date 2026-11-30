@@ -374,32 +374,47 @@ def _report_locked(root: str) -> None:
 
 
 def _dump_dotnet_processes() -> None:
-    """Best-effort dump of the dotnet-family processes still
-    alive (dotnet, VBCSCompiler, MSBuild) with their command
-    lines, so a stuck tempdir cleanup names its locker. Never
-    raises; a missing tool just prints that the dump is
+    """Best-effort dump of the processes that could hold the
+    temp dir: the dotnet family (dotnet, VBCSCompiler, MSBuild)
+    with their full command lines, plus any process still alive
+    whose parent is this harness (an orphaned program or pair
+    server). Format-List, not Format-Table: the table truncated
+    the command line and hid CreationDate (run 46354584554 named
+    a suspect `dotnet exec ... avalonia.buildservices ...` but
+    not when it started or who spawned it). ParentProcessId +
+    CreationDate pin the locker to the build that spawned it.
+    Never raises; a missing tool just prints that the dump is
     unavailable."""
     try:
         if os.name == "nt":
             ps = ("Get-CimInstance Win32_Process | Where-Object "
                   "{ $_.Name -match '^(dotnet|VBCSCompiler|MSBuild)"
-                  "\\.exe$' } | Select-Object ProcessId, Name, "
-                  "CommandLine, CreationDate | Format-Table "
-                  "-AutoSize | Out-String -Width 250")
+                  "\\.exe$' -or $_.ParentProcessId -eq "
+                  f"{os.getpid()} }} | Select-Object ProcessId, "
+                  "ParentProcessId, Name, CommandLine, "
+                  "CreationDate, ExecutablePath | Format-List | "
+                  "Out-String -Width 1000")
             r = subprocess.run(
                 ["powershell", "-NoProfile", "-Command", ps],
                 capture_output=True, text=True, timeout=20)
             out = (r.stdout or "").strip()
-            print("dotnet processes still alive:\n"
+            print("processes that could hold the temp dir:\n"
                   + (out if out else "  (none)"))
         else:
-            r = subprocess.run(["ps", "-eo", "pid,etime,args"],
+            r = subprocess.run(["ps", "-eo", "pid,ppid,etime,args"],
                                capture_output=True, text=True,
                                timeout=20)
-            lines = [ln for ln in (r.stdout or "").splitlines()
-                     if any(k in ln.lower() for k in
-                            ("dotnet", "vbcscompiler", "msbuild"))]
-            print("dotnet processes still alive:")
+            me = str(os.getpid())
+            lines = []
+            for ln in (r.stdout or "").splitlines():
+                parts = ln.split()
+                if len(parts) < 2:
+                    continue
+                if (any(k in ln.lower() for k in
+                        ("dotnet", "vbcscompiler", "msbuild"))
+                        or parts[1] == me):
+                    lines.append(ln)
+            print("processes that could hold the temp dir:")
             for ln in lines[:20]:
                 print("  " + ln.strip())
             if not lines:
