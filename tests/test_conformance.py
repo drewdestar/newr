@@ -154,8 +154,12 @@ class TestTempdir(unittest.TestCase):
 class TestKillAvaloniaCollector(unittest.TestCase):
     def test_noop_off_windows(self):
         # The Collector only exists on Windows; off Windows the
-        # helper must not shell out at all.
-        with mock.patch("subprocess.run") as run:
+        # helper must not shell out at all. Patch os.name so the
+        # test means the same on every runner: without the patch
+        # it passes on POSIX and runs for real (and fails) on the
+        # Windows runners, where os.name is "nt".
+        with mock.patch.object(os, "name", "posix"), \
+                mock.patch("subprocess.run") as run:
             self.assertEqual(_kill_avalonia_collector(), 0)
         run.assert_not_called()
 
