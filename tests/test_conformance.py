@@ -11,6 +11,7 @@ same programs are run through every target (Gleam model, see
 conformance/README.md).
 """
 
+import os
 import subprocess
 import sys
 import tempfile
@@ -18,7 +19,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from conformance.run import _tempdir, _wait_listening
+from conformance.run import (_kill_avalonia_collector, _tempdir,
+                             _wait_listening)
 
 
 def _fake_server(code: str) -> subprocess.Popen:
@@ -147,6 +149,38 @@ class TestTempdir(unittest.TestCase):
                 self.assertEqual(d, "/tmp/fake-tempdir")
         self.assertEqual(seen, {"prefix": "test-build-app-",
                                 "dir": "/tmp/x"})
+
+
+class TestKillAvaloniaCollector(unittest.TestCase):
+    def test_noop_off_windows(self):
+        # The Collector only exists on Windows; off Windows the
+        # helper must not shell out at all.
+        with mock.patch("subprocess.run") as run:
+            self.assertEqual(_kill_avalonia_collector(), 0)
+        run.assert_not_called()
+
+    def test_windows_kill_targets_the_collector(self):
+        # On Windows the helper asks powershell for the Collector
+        # by its full dll name and stops what it finds; the count
+        # it prints back is the return value.
+        result = mock.Mock(stdout="2\n", stderr="", returncode=0)
+        with mock.patch.object(os, "name", "nt"), \
+                mock.patch("subprocess.run",
+                           return_value=result) as run:
+            self.assertEqual(_kill_avalonia_collector(), 2)
+        cmd = run.call_args.args[0]
+        self.assertEqual(cmd[0], "powershell")
+        joined = " ".join(cmd)
+        # The name is regex-escaped in the -match pattern.
+        self.assertIn("Avalonia\\.BuildServices\\.Collector", joined)
+        self.assertIn("Stop-Process", joined)
+
+    def test_windows_kill_failure_is_best_effort(self):
+        # A powershell failure must not fail the run.
+        with mock.patch.object(os, "name", "nt"), \
+                mock.patch("subprocess.run",
+                           side_effect=OSError("no powershell")):
+            self.assertEqual(_kill_avalonia_collector(), 0)
 
 
 if __name__ == "__main__":

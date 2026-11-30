@@ -423,6 +423,58 @@ def _dump_dotnet_processes() -> None:
         print(f"dotnet process dump unavailable: {exc}")
 
 
+#: PowerShell that kills the Avalonia build-services Collector:
+#: `dotnet exec ... Avalonia.BuildServices.Collector.dll` is
+#: spawned by MSBuild when a project references Avalonia (every
+#: `ui.*` program gets the Avalonia PackageReferences), and it
+#: stays alive after the build with the project directory as its
+#: working directory, so the per-program temp dir cannot be
+#: deleted on Windows (WinError 32, no locked file inside).
+#: `dotnet build-server shutdown` does not kill it: it is not a
+#: build server. Killing it after the build is safe: the build
+#: already finished, and the next ui build respawns it. The
+#: command prints the number of processes killed.
+_AVALONIA_COLLECTOR_PS = (
+    "$procs = Get-CimInstance Win32_Process | Where-Object "
+    "{ $_.CommandLine -match 'Avalonia\\.BuildServices\\.Collector' }; "
+    "$procs | ForEach-Object { Stop-Process -Id $_.ProcessId -Force "
+    "-ErrorAction SilentlyContinue }; @($procs).Count")
+
+
+def _kill_avalonia_collector() -> int:
+    """Kill the Avalonia BuildServices Collector, if one is alive.
+
+    The locker behind the cs-win tempdir failure (run 46362642880,
+    job 141661051020): the first `ui.*` program after mod_time
+    (mod_ui_button) pulls Avalonia at build time, MSBuild spawns
+    the Collector at 06:16:03 UTC, the conformance run crashes at
+    06:16:20 UTC deleting that program's temp dir, and the dump
+    shows the Collector as the only dotnet-family process still
+    alive (parent MSBuild node already dead). Windows-only: POSIX
+    lets you delete a directory that is a process cwd, so this
+    never fires there. Best-effort, never raises; returns how
+    many Collector processes were killed (0 when none was alive).
+    """
+    if os.name != "nt":
+        return 0
+    try:
+        r = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             _AVALONIA_COLLECTOR_PS],
+            capture_output=True, text=True, timeout=30)
+        try:
+            killed = int((r.stdout or "").strip())
+        except ValueError:
+            killed = 0
+        if killed:
+            print(f"killed {killed} Avalonia BuildServices "
+                  f"Collector process(es)")
+        return killed
+    except Exception as exc:  # noqa: BLE001 - best-effort cleanup
+        print(f"Avalonia Collector kill failed: {exc}")
+        return 0
+
+
 def _build_to_temp(source: Path, target: str = "py") -> dict[str, str]:
     """Build a source into a temp dir; return {basename: text}.
 
@@ -1009,6 +1061,15 @@ def run_conformance(target: str = "py", only: str | None = None) -> int:
                      "-p:UseSharedCompilation=false",
                      str(Path(d) / (path.stem + ".csproj"))],
                     capture_output=True, text=True, cwd=ROOT, env=env)
+                # Kill the Avalonia Collector the build may have
+                # spawned (a `ui.*` program pulls Avalonia, and
+                # MSBuild starts the Collector, which stays alive
+                # holding the project dir and makes this temp dir
+                # undeletable on Windows). It runs before the
+                # returncode check so a failed build is cleaned
+                # up too; the run below is `dotnet <dll>`, no
+                # MSBuild, so nothing respawns it before cleanup.
+                _kill_avalonia_collector()
                 if b.returncode != 0:
                     print(f"FAIL {path.name}: dotnet build exit "
                           f"{b.returncode}\n{b.stdout}{b.stderr}")
