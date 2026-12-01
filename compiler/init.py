@@ -42,7 +42,7 @@ target: it searches for `newr.json` starting in the main file's
 directory and walking up. An explicit `--target` always wins. A
 missing manifest changes nothing (the default stays `py`, as before);
 a malformed manifest, or a `target` value that is not one of the
-seven targets, is an error naming the file, never a silent fallback.
+eight targets, is an error naming the file, never a silent fallback.
 
 `newr init` refuses to run in a directory that already has a
 `newr.json` or a `main.newr`, so it can never clobber existing work.
@@ -55,7 +55,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-VALID_TARGETS = ("py", "js", "java", "cs", "rs", "kt", "dart")
+VALID_TARGETS = ("py", "js", "java", "cs", "rs", "kt", "dart", "swift")
 
 MANIFEST_FILENAME = "newr.json"
 
@@ -85,6 +85,7 @@ _RUN_COMMAND = {
     "rs": "rustc main.rs && ./main",
     "kt": "kotlinc *.kt -include-runtime -d main.jar && java -jar main.jar",
     "dart": "dart main.dart",
+    "swift": "swiftc -parse-as-library *.swift -o main && ./main",
 }
 
 

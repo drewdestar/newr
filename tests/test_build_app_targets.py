@@ -1,4 +1,4 @@
-"""End-to-end `newr build --app` tests for all seven targets
+"""End-to-end `newr build --app` tests for all eight targets
 (SPEC.md section 22.2, M8d Phase 2 integration).
 
 Builds examples/hello.newr for each target through ./newr, runs
@@ -39,6 +39,7 @@ _KOTLIN_BIN = HOME / "kotlin" / "kotlinc" / "bin"
 _DOTNET_BIN = HOME / ".dotnet"
 _CARGO_BIN = HOME / ".cargo" / "bin"
 _DART_BIN = HOME / "dart-sdk" / "dart-sdk" / "bin"
+_SWIFT_BIN = HOME / "swift" / "usr" / "bin"
 
 JAVA = shutil.which("java", path=str(_JAVA_BIN)) or shutil.which("java")
 JAVAC = shutil.which("javac", path=str(_JAVA_BIN)) \
@@ -51,6 +52,8 @@ RUSTC = shutil.which("rustc", path=str(_CARGO_BIN)) \
     or shutil.which("rustc")
 DART = shutil.which("dart", path=str(_DART_BIN)) \
     or shutil.which("dart")
+SWIFTC = shutil.which("swiftc", path=str(_SWIFT_BIN)) \
+    or shutil.which("swiftc")
 
 #: Loose timeouts: the VM CPU is small and several agents run in
 #: parallel, so a build or an artifact run must not fail on a slow
@@ -65,7 +68,7 @@ def _env() -> dict[str, str]:
     SCRATCH_ROOT.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ)
     bins = [str(_JAVA_BIN), str(_KOTLIN_BIN), str(_DOTNET_BIN),
-            str(_CARGO_BIN), str(_DART_BIN)]
+            str(_CARGO_BIN), str(_DART_BIN), str(_SWIFT_BIN)]
     env["PATH"] = os.pathsep.join(bins + [env.get("PATH", "")])
     env["TMPDIR"] = str(SCRATCH_ROOT)
     return env
@@ -139,6 +142,13 @@ TARGETS = {
         "run": lambda work, java: [str(work / "dist/hello-dart"
                                        "/hello")],
         "toolchain": {"dart"},
+    },
+    "swift": {
+        "available": SWIFTC is not None,
+        "artifact": "dist/hello-swift/hello",
+        "run": lambda work, java: [str(work / "dist/hello-swift"
+                                       "/hello")],
+        "toolchain": {"swift"},
     },
 }
 

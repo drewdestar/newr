@@ -13,10 +13,11 @@ from pathlib import Path
 
 from conformance.run import (GOLDENS, GOLDENS_JS, GOLDENS_JAVA,
                              GOLDENS_CS, GOLDENS_RS, GOLDENS_KT,
-                             GOLDENS_DART, GOLDEN_DIR, GOLDEN_DIR_JS,
+                             GOLDENS_DART, GOLDENS_SWIFT, GOLDEN_DIR,
+                             GOLDEN_DIR_JS,
                              GOLDEN_DIR_JAVA, GOLDEN_DIR_CS,
                              GOLDEN_DIR_RS, GOLDEN_DIR_KT,
-                             GOLDEN_DIR_DART, ROOT,
+                             GOLDEN_DIR_DART, GOLDEN_DIR_SWIFT, ROOT,
                              _build_to_temp)
 
 
@@ -247,6 +248,39 @@ class TestGoldensDart(unittest.TestCase):
                                     f"golden {golden} is missing — "
                                     f"run `python3 conformance/run.py "
                                     f"--bless --target dart --only {name}`")
+                    expected = golden.read_text(encoding="utf-8")
+                    actual = built[out]
+                    if actual != expected:
+                        diff = "".join(difflib.unified_diff(
+                            expected.splitlines(keepends=True),
+                            actual.splitlines(keepends=True),
+                            fromfile=f"golden {out}",
+                            tofile=f"emitted {out}"))
+                        self.fail(f"golden {out} is stale:\n{diff}")
+
+
+class TestGoldensSwift(unittest.TestCase):
+    """The Swift twins: same sources, `.swift` outputs,
+    compare-only. Regeneration needs an explicit
+    `python3 conformance/run.py --bless --target swift
+    [--only <name>]`; never hand-edit a golden.
+
+    Bot programs (hello_bot, shop, showcase) are NOT goldens for
+    Swift - the Swift bot emitter is pending (SwiftDisc), so they
+    fail cleanly at _emit_bot_file and cannot be blessed.
+    """
+
+    def test_goldens_swift_match_emitted_output(self):
+        for name in sorted(GOLDENS_SWIFT):
+            with self.subTest(golden=name):
+                source, outputs = GOLDENS_SWIFT[name]
+                built = _build_to_temp(Path(source), target="swift")
+                for out in outputs:
+                    golden = GOLDEN_DIR_SWIFT / out
+                    self.assertTrue(golden.is_file(),
+                                    f"golden {golden} is missing — "
+                                    f"run `python3 conformance/run.py "
+                                    f"--bless --target swift --only {name}`")
                     expected = golden.read_text(encoding="utf-8")
                     actual = built[out]
                     if actual != expected:

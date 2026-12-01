@@ -2176,14 +2176,42 @@ byte offsets, not line/col (§16).
 | 5 | Rust | serenity + poise | **serenity 0.12.5** + **poise 0.7.1** (12 Oct 2026) | **P1** | `Cargo.toml` + `src/main.rs`; verify `cargo check`; MSRV 1.74 |
 | 6 | Kotlin | Kord | **0.18.1** | **P2** | Gradle Kotlin DSL project; verify `gradle build` |
 | 7 | Dart | nyxx (+ nyxx_commands) | **nyxx 6.9.1** + `nyxx_commands` 6.1.0 | **P2** | `pubspec.yaml` + `main.dart`; verify `dart analyze` |
+| 8 | Swift | SwiftDisc | **2.5.0** (re-checked 30 Nov 2026: 45★, one maintainer, MIT, Swift 6.2) | **P2** | One `.swift` per `.newr` file; main file `<stem>.swift` with `@main` struct; plain `swiftc -parse-as-library *.swift -o <stem>` (the flag is required: a plain `swiftc` treats the files as top-level code and rejects `@main` - CI run 46574810825); bot programs need Package.swift + SwiftDisc (pending) |
 
 Deferred (real library, blocked/niche, with revisit triggers - see the
 expansion doc §2): Go (DiscordGo fork 0x00-sys, 0 tags - revisit when it
-tags a release), Swift (SwiftDisc 2.5.0, 46★, one maintainer - re-check
-~May 2027), C++ (DPP 10.1.6 - codegen complexity, only on user demand),
+tags a release), C++ (DPP 10.1.6 - codegen complexity, only on user demand),
 Elixir/Ruby/PHP (libraries alive, niche demand). **Not viable:** Crystal,
 Lua, Javacord (dead 2023). **NEVER:** Disnake (CONTRIBUTING bans ALL LLM
 contributions repo-wide, verified verbatim).
+
+**Swift status (30 Nov 2026, by user order - this supersedes the old
+"re-check ~May 2027" trigger):** the core emitter is complete
+(`compiler/emitter_swift.py`): it emits all 101 conformance programs
+without error, and 4 goldens are pinned (`goldens/swift/`). Execution is
+pending on one thing that does not exist yet - `compiler/newr_rt.swift`
+(a Swift 6.2 toolchain is installed on this VM at `~/swift` since
+1 Dec 2026, and the `-parse-as-library` fix in the same commit
+unblocked plain-program compilation) - so the
+conformance run is emit-only until the runtime lands. The bot emitter is NOT
+built: bot programs fail cleanly with E4001. SwiftDisc 2.5.0 is the
+chosen bot library (actor `DiscordClient`, `SlashCommandRouter`,
+`ViewManager`, `Collectors`, typed `Codable` models, URLSession default
+transport, `SwiftDiscAHCTransport` for Linux proxy support), re-checked
+live 30 Nov 2026: M1tsumi/SwiftDisc, 45 stars, one maintainer, MIT,
+Swift 6.2, **no commit since the 2.5.0 release on 2026-06-30** (HEAD
+`d858271`). Known gaps the bot emitter must work around: option
+`min:`/`max:` and `default:` are not in the SwiftDisc command model
+(validate in the handler; bind as `T?` and fall back with `??`);
+ephemeral first reply has no public API (only followups take
+`ephemeral:` - use the raw callback POST or defer-then-followup);
+no `ModalBuilder` (hand-assemble components, walk them for values);
+no `only:` gating and no per-component handlers (dispatch on
+`custom_id`, check the invoker manually); no `task every` scheduler
+(write a `Task.sleep` loop); no store/economy (the emitter's job,
+not SwiftDisc's). The full mapping is recorded in
+`compiler/emitter_swift.py`'s header docstring. Per the owner rule
+(G16) Swift does not ship until it has a named owner + a CI job.
 
 Targets now produce **general programs**, not only bots: a program with no
 discord module compiles to a plain program in each target (a CLI in Python,

@@ -61,13 +61,14 @@ USAGE = """Usage: newr [--json] [--error-format=json] <command> [args]
 
   check <file> [--fast]  verify a .newr program (parse, resolve, check);
                          writes nothing
-  build <file> [--target py|js|java|cs|rs|kt|dart] [-o <out>] [--line-comments] [--check] [--fast] [--app]
+  build <file> [--target py|js|java|cs|rs|kt|dart|swift] [-o <out>] [--line-comments] [--check] [--fast] [--app]
                          build a .newr program into runnable Python
                          (default: the target in newr.json, else py),
                          JavaScript (--target js),
                          Java (--target java), C# (--target cs),
-                         Rust (--target rs), Kotlin (--target kt) or
-                         Dart (--target dart); --app packages the
+                         Rust (--target rs), Kotlin (--target kt),
+                         Dart (--target dart) or Swift (--target swift);
+                         --app packages the
                          emitted program into dist/<name>-<target>/
                          with BUILD-RECEIPT.json (SPEC.md section 22.2)
   fmt <file>... [--check]
@@ -78,11 +79,11 @@ USAGE = """Usage: newr [--json] [--error-format=json] <command> [args]
                          apply safe, unambiguous diagnostic fixes
                          (SPEC.md section 5.2); --dry-run prints the
                          fixes without rewriting anything
-  init [dir] [--name <name>] [--target py|js|java|cs|rs|kt|dart]
+  init [dir] [--name <name>] [--target py|js|java|cs|rs|kt|dart|swift]
                          scaffold a new project (main.newr + newr.json
                          + locales/ + .env.example + .gitignore);
                          refuses when newr.json or main.newr exists
-  test [paths]... [--target py|js|java|cs|rs|kt|dart]
+  test [paths]... [--target py|js|java|cs|rs|kt|dart|swift]
                          run `fn test_*()` functions through one
                          target's emitter; a path is a .newr file
                          or a directory (all .newr files under it);
@@ -123,14 +124,14 @@ the program has no errors (warnings are fine), 4 when it has errors,
            all Discord validation. The result is not verified — say so
            in the output.
 """,
-    "build": """Usage: newr build <file> [--target py|js|java|cs|rs|kt|dart] [-o <out>] [--line-comments] [--check] [--fast] [--app]
+    "build": """Usage: newr build <file> [--target py|js|java|cs|rs|kt|dart|swift] [-o <out>] [--line-comments] [--check] [--fast] [--app]
 
 Build a .newr program into runnable code for one target (Python and
-TypeScript are P0, Java/C#/Rust P1, Kotlin/Dart P2). When --target is
+TypeScript are P0, Java/C#/Rust P1, Kotlin/Dart/Swift P2). When --target is
 omitted, the target comes from newr.json (SPEC.md section 11),
 searched upward from the program's directory; without a manifest the
 default is py, as before. A malformed manifest, or a target value
-that is not one of the seven targets, is an error naming the file.
+that is not one of the eight targets, is an error naming the file.
 
 M2: `--target py` (the default) emits Python — one `.py` per `.newr`
 file, written next to the input (or to `-o` for the main file), plus a
@@ -153,10 +154,17 @@ used, a `Cargo.toml` rides along so the program runs with
 `--target kt` emits Kotlin (one `.kt` per `.newr` file plus
 `newr_rt.kt` when used, run with `kotlinc *.kt -include-runtime
 -d <stem>.jar && java -jar <stem>.jar`; bot programs also get a
-standalone `<stem>_deploy.kt`), and `--target dart` emits Dart (one
+standalone `<stem>_deploy.kt`), `--target dart` emits Dart (one
 `.dart` per `.newr` file plus `newr_rt.dart` when used, run with
 `dart <stem>.dart`; bot programs also get a standalone
-`<stem>_deploy.dart`). `--check` runs the same pipeline as
+`<stem>_deploy.dart`), and `--target swift` emits Swift (one
+`.swift` per `.newr` file, the main file `<stem>.swift` with an
+`@main` struct as the entry point, plus `newr_rt.swift` when
+used, run with `swiftc -parse-as-library *.swift -o <stem> &&
+./<stem>` (the flag is required: a plain `swiftc` treats the
+files as top-level code and rejects `@main`); bot
+programs are not yet supported).
+`--check` runs the same pipeline as
 `newr check` and writes nothing.
 `--line-comments` adds `# newr:<file>:<line>` comments to the emitted
 code. `--fast` parses + resolves only, skipping the full type check
@@ -218,7 +226,7 @@ usage error.
               applied per file and exit 4 when any file would change
               (for CI, like `fmt --check`).
 """,
-    "init": """Usage: newr init [dir] [--name <name>] [--target py|js|java|cs|rs|kt|dart]
+    "init": """Usage: newr init [dir] [--name <name>] [--target py|js|java|cs|rs|kt|dart|swift]
 
 Scaffold a new project in [dir] (the current directory when omitted;
 created when missing): main.newr (a hello program), newr.json (the
@@ -236,7 +244,7 @@ never overwrites existing work), 2 when a file cannot be written.
   --name <name>     project name in newr.json (default: directory name)
   --target <target> default build target in newr.json (default: py)
 """,
-    "test": """Usage: newr test [paths]... [--target py|js|java|cs|rs|kt|dart]
+    "test": """Usage: newr test [paths]... [--target py|js|java|cs|rs|kt|dart|swift]
 
 Run the tests of .newr programs: `fn test_*()` functions and
 `test "display name":` blocks, in source order across both forms.
@@ -544,6 +552,13 @@ A privileged intent (members, message_content, presences) was
 declared. Discord requires verification/approval for privileged
 intents in bots in 10,000+ servers. If the bot will stay small, the
 intent is fine; if it will grow, plan the verification early.""",
+    "W1011": """W1011: target runtime missing.
+
+The program uses runtime helpers, but the target's runtime file
+(compiler/newr_rt.<ext>) does not exist yet, so the emitted program
+cannot run. The emitted files are still written and are valid for
+review and golden comparison. (The Swift runtime is pending: the
+Swift emitter is complete, newr_rt.swift is not built yet.)""",
 }
 
 # ---------------------------------------------------------------- pipeline
@@ -1336,6 +1351,11 @@ def _build_emit(args: list[str], *, output: str | None,
         suffix = ".dart"
         rt_name = "newr_rt.dart"
         rt_copy_name = rt_name
+    elif target == "swift":
+        from .emitter_swift import EmitterError, emit_program
+        suffix = ".swift"
+        rt_name = "newr_rt.swift"
+        rt_copy_name = rt_name
     else:
         from .emitter import EmitterError, emit_program
         suffix = ".py"
@@ -1343,10 +1363,11 @@ def _build_emit(args: list[str], *, output: str | None,
         rt_copy_name = rt_name
     try:
         sources = {f: get_source(f) for f in program.files}
-        if target in ("java", "cs", "rs", "kt", "dart"):
+        if target in ("java", "cs", "rs", "kt", "dart", "swift"):
             # The output stem is the public class name (Java) / the
             # project name (C#) / the binary name (Rust) / the main
-            # file stem (Kotlin, Dart); it comes from -o when given.
+            # file stem (Kotlin, Dart, Swift); it comes from -o when
+            # given.
             output_stem = Path(output).stem if output else None
             result = emit_program(program, main_path=str(path),
                                   sources=sources,
@@ -1376,12 +1397,12 @@ def _build_emit(args: list[str], *, output: str | None,
     out_dir.mkdir(parents=True, exist_ok=True)
     main_out = (Path(output) if output
                 else path.with_suffix(suffix))
-    if target in ("java", "rs", "kt", "dart") and output:
+    if target in ("java", "rs", "kt", "dart", "swift") and output:
         # The Java main file MUST be named after its public class
         # (K1) — the -o path controls the directory, but the file
         # name comes from the emitter (the sanitized stem). Same for
-        # Rust/Kotlin/Dart: the main file is stem-named, so -o only
-        # picks the directory.
+        # Rust/Kotlin/Dart/Swift: the main file is stem-named, so -o
+        # only picks the directory.
         main_out = main_out.parent / result.main_file
     for name, text in result.files.items():
         if output and name == result.main_file:
@@ -1389,19 +1410,45 @@ def _build_emit(args: list[str], *, output: str | None,
         else:
             dest = main_out.parent / name
         dest.write_text(text, encoding="utf-8")
+    # Whether the runtime file was actually copied next to the
+    # output (False when the program does not use it, or when the
+    # runtime file is missing - see the W1011 warning above).
+    rt_copied = False
     if result.uses_rt:
         # Copy compiler/newr_rt.py (or newr_rt.js / newr_rt.java /
         # newr_rt.cs) next to the output (D4) — read via the package
-        # so the zipapp build keeps working.
+        # so the zipapp build keeps working. A missing runtime file
+        # is a WARNING, not an error: the emission succeeded and
+        # the files are written, but the program cannot run until
+        # the runtime exists (the Swift runtime does not exist yet
+        # - the emitter is complete, the runtime is not). The
+        # warning keeps `bless` and the conformance runner able to
+        # verify emission while the runtime is pending.
         import importlib.resources as _res
+        rt_text = None
         try:
             rt_text = (_res.files("compiler") / rt_name
                        ).read_text(encoding="utf-8")
         except Exception:
-            rt_text = (Path(__file__).parent / rt_name
-                       ).read_text(encoding="utf-8")
-        (main_out.parent / rt_copy_name).write_text(
-            rt_text, encoding="utf-8")
+            try:
+                rt_text = (Path(__file__).parent / rt_name
+                           ).read_text(encoding="utf-8")
+            except Exception:
+                rt_text = None
+        if rt_text is None:
+            diagnostics.append(Diagnostic(
+                span=Span(str(path), 0, 1), code="W1011",
+                severity="warning",
+                message=f"the {target} runtime ({rt_name}) is "
+                        "missing - the program uses runtime helpers, "
+                        "but the runtime file has not been built yet, "
+                        "so the emitted program cannot run",
+                help="the emitter is complete; the runtime file "
+                     "compiler/newr_rt.swift is still missing"))
+        else:
+            (main_out.parent / rt_copy_name).write_text(
+                rt_text, encoding="utf-8")
+            rt_copied = True
     app_result = None
     if app:
         # SPEC section 22.2: emit first (unchanged, above), then
@@ -1413,7 +1460,7 @@ def _build_emit(args: list[str], *, output: str | None,
             main_out.name if name == result.main_file else name
             for name in result.files
         ]
-        if result.uses_rt:
+        if rt_copied:
             emitted_files.append(rt_copy_name)
         try:
             app_result = package_app(
@@ -1461,7 +1508,7 @@ def _build_emit(args: list[str], *, output: str | None,
             dests.append(str(main_out))
         else:
             dests.append(str(main_out.parent / name))
-    if result.uses_rt:
+    if rt_copied:
         dests.append(str(main_out.parent / rt_copy_name))
     names = ", ".join(dests)
     if warnings:
