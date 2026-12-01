@@ -1,9 +1,11 @@
 """Tests for the Swift emitter (compiler/emitter_swift.py, SPEC §18
 target #8).
 
-Emit-only for now: `swiftc` is not installed on this VM and
-`compiler/newr_rt.swift` does not exist yet, so no test compiles
-or runs the emitted program. Every test pins a decision from the
+Emit-only for now: `compiler/newr_rt.swift` does not exist yet,
+so no test compiles or runs the emitted program (`swiftc` 6.2
+itself is installed on this VM at `~/swift` since 1 Dec 2026;
+the app-pack path in tests/test_build_app_targets.py does
+compile the emitted `hello.swift`). Every test pins a decision from the
 emitter's docstring or a SPEC rule the emitter must preserve -
 including the Swift-specific traps (Int64 everywhere, checked
 arithmetic via NewrRt helpers, `@main` struct entry point because
@@ -13,8 +15,10 @@ closures capture by value via snapshot locals, structs are Swift
 structs with per-line `let` fields).
 
 When a Swift toolchain and the runtime land, add a `run_swift_src`
-helper (compile with `swiftc *.swift -o <stem>`, run the binary)
-guarded by `skipUnless(SWIFTC and RT_SWIFT_SRC.exists(), ...)`
+helper (compile with `swiftc -parse-as-library *.swift -o <stem>`,
+run the binary; the flag is required because a plain `swiftc`
+treats the files as top-level code and rejects `@main` - CI run
+46574810825) guarded by `skipUnless(SWIFTC and RT_SWIFT_SRC.exists(), ...)`
 and promote the emit assertions to run assertions, mirroring
 tests/test_emitter_kt.py.
 """

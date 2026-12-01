@@ -4,7 +4,15 @@
 The Swift artifact is a single native binary, built with the same
 command the conformance runner uses (`conformance/run.py`):
 
-    swiftc <all .swift files> -o <name>
+    swiftc -parse-as-library <all .swift files> -o <name>
+
+(`-parse-as-library` is required, not optional: a plain
+`swiftc hello.swift` treats the single file as top-level code,
+so the emitter's `@main` struct is rejected with "'main'
+attribute cannot be used in a module that contains top-level
+code" - CI run 46574810825 failed on exactly this, one test,
+in every ubuntu/macos job. With the flag the module is a
+library and `@main` is the entry point.)
 
 and the artifact is `<name>` in `dist/<name>-swift/`, runnable
 directly. A `db.*` program links the system SQLite library
@@ -25,10 +33,10 @@ in `compiler/app_pack.py`.
 time from `swiftc --version`. When swiftc is missing the value
 is "unknown" and `package_swift` raises `AppPackError` before
 any receipt is built, so "unknown" never reaches a receipt.
-On this VM swiftc is NOT installed (verified 30 Nov 2026), so
-`newr build --app --target swift` fails cleanly with the install
-instructions below until a Swift toolchain (swift.org 6.2+)
-is installed.
+Swift 6.2 is installed on this VM at `~/swift` (1 Dec 2026),
+so `newr build --app --target swift` works here; on a machine
+without a toolchain it fails cleanly with the install
+instructions below.
 
 A packager failure raises `AppPackError` naming the failing
 command; the CLI turns it into an exit-4 build error, never a
@@ -52,7 +60,10 @@ from .app_pack import AppPackError, SCRATCH_ROOT, _uses_db
 
 #: The command the swift packager runs (used in failure
 #: diagnostics so the user can reproduce the step by hand).
-COMPILE_COMMAND = "swiftc <all .swift files> -o <name>"
+#: `-parse-as-library`: without it a plain `swiftc` treats the
+#: files as top-level code and rejects the emitter's `@main`
+#: struct (CI run 46574810825).
+COMPILE_COMMAND = "swiftc -parse-as-library <all .swift files> -o <name>"
 
 #: How much of a failed build's stderr to keep in the diagnostic:
 #: enough to name the real error, short enough to stay readable.
@@ -224,7 +235,8 @@ def _build_plain_binary(*, app_name: str, staging: Path,
     Returns the installed binary path."""
     swiftc = _require_swiftc()
     built = staging / app_name
-    argv = [swiftc, *swift_files, "-o", str(built)]
+    argv = [swiftc, "-parse-as-library", *swift_files,
+            "-o", str(built)]
     if uses_db:
         argv.append("-lsqlite3")
     env = _build_env(staging)

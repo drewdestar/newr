@@ -27,7 +27,10 @@ own `<Stem>.swift`, wrapped in an `enum <Stem>` namespace (Swift
 enums with no cases cannot be instantiated - the standard
 namespace idiom); imported names are qualified `<Stem>.name`. A
 program with no main file stem gets `Module`. Plain programs
-compile flat with `swiftc *.swift` (no Package.swift needed); a
+compile flat with `swiftc -parse-as-library *.swift` (no
+Package.swift needed; the flag is required because a plain
+`swiftc` treats the files as top-level code and rejects the
+`@main` entry point - CI run 46574810825); a
 bot program also gets a `Package.swift` (SwiftDisc is a package
 dependency - see the bot section).
 

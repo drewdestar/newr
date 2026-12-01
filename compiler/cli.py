@@ -160,7 +160,9 @@ standalone `<stem>_deploy.kt`), `--target dart` emits Dart (one
 `<stem>_deploy.dart`), and `--target swift` emits Swift (one
 `.swift` per `.newr` file, the main file `<stem>.swift` with an
 `@main` struct as the entry point, plus `newr_rt.swift` when
-used, run with `swiftc *.swift -o <stem> && ./<stem>`; bot
+used, run with `swiftc -parse-as-library *.swift -o <stem> &&
+./<stem>` (the flag is required: a plain `swiftc` treats the
+files as top-level code and rejects `@main`); bot
 programs are not yet supported).
 `--check` runs the same pipeline as
 `newr check` and writes nothing.

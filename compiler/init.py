@@ -85,7 +85,7 @@ _RUN_COMMAND = {
     "rs": "rustc main.rs && ./main",
     "kt": "kotlinc *.kt -include-runtime -d main.jar && java -jar main.jar",
     "dart": "dart main.dart",
-    "swift": "swiftc *.swift -o main && ./main",
+    "swift": "swiftc -parse-as-library *.swift -o main && ./main",
 }
 
 

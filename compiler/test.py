@@ -492,8 +492,9 @@ def _run_command(target: str, out_dir: Path, main_file: str,
                                 "swift/usr/bin",
                                 "swiftc (Swift toolchain)")
         binary = out_dir / stem
-        _compile(out_dir, [swiftc, *[str(p) for p in
-                                      out_dir.glob("*.swift")],
+        _compile(out_dir, [swiftc, "-parse-as-library",
+                           *[str(p) for p in
+                             out_dir.glob("*.swift")],
                            "-o", str(binary)])
         return [str(binary)], None, {}
     # dart

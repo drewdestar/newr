@@ -2176,7 +2176,7 @@ byte offsets, not line/col (§16).
 | 5 | Rust | serenity + poise | **serenity 0.12.5** + **poise 0.7.1** (12 Oct 2026) | **P1** | `Cargo.toml` + `src/main.rs`; verify `cargo check`; MSRV 1.74 |
 | 6 | Kotlin | Kord | **0.18.1** | **P2** | Gradle Kotlin DSL project; verify `gradle build` |
 | 7 | Dart | nyxx (+ nyxx_commands) | **nyxx 6.9.1** + `nyxx_commands` 6.1.0 | **P2** | `pubspec.yaml` + `main.dart`; verify `dart analyze` |
-| 8 | Swift | SwiftDisc | **2.5.0** (re-checked 30 Nov 2026: 45★, one maintainer, MIT, Swift 6.2) | **P2** | One `.swift` per `.newr` file; main file `<stem>.swift` with `@main` struct; plain `swiftc *.swift -o <stem>`; bot programs need Package.swift + SwiftDisc (pending) |
+| 8 | Swift | SwiftDisc | **2.5.0** (re-checked 30 Nov 2026: 45★, one maintainer, MIT, Swift 6.2) | **P2** | One `.swift` per `.newr` file; main file `<stem>.swift` with `@main` struct; plain `swiftc -parse-as-library *.swift -o <stem>` (the flag is required: a plain `swiftc` treats the files as top-level code and rejects `@main` - CI run 46574810825); bot programs need Package.swift + SwiftDisc (pending) |
 
 Deferred (real library, blocked/niche, with revisit triggers - see the
 expansion doc §2): Go (DiscordGo fork 0x00-sys, 0 tags - revisit when it
@@ -2189,9 +2189,11 @@ contributions repo-wide, verified verbatim).
 "re-check ~May 2027" trigger):** the core emitter is complete
 (`compiler/emitter_swift.py`): it emits all 101 conformance programs
 without error, and 4 goldens are pinned (`goldens/swift/`). Execution is
-pending on two things that do not exist yet - `compiler/newr_rt.swift`
-and a Swift toolchain (`swiftc` is not installed on this VM) - so the
-conformance run is emit-only until both land. The bot emitter is NOT
+pending on one thing that does not exist yet - `compiler/newr_rt.swift`
+(a Swift 6.2 toolchain is installed on this VM at `~/swift` since
+1 Dec 2026, and the `-parse-as-library` fix in the same commit
+unblocked plain-program compilation) - so the
+conformance run is emit-only until the runtime lands. The bot emitter is NOT
 built: bot programs fail cleanly with E4001. SwiftDisc 2.5.0 is the
 chosen bot library (actor `DiscordClient`, `SlashCommandRouter`,
 `ViewManager`, `Collectors`, typed `Codable` models, URLSession default

@@ -116,9 +116,10 @@ DART = _which("dart", path=str(_DART_HOME / "dart-sdk" / "bin")) \
 
 # Toolchain (Swift): swiftc lives in /usr/bin on macOS (Xcode
 # Command Line Tools) or in the Swift.org toolchain's usr/bin on
-# Linux; otherwise the PATH. This VM has no swiftc (verified
-# 2026-11-30), so Swift execution is skipped and only emission is
-# verified until a toolchain is installed.
+# Linux; otherwise the PATH. Swift 6.2 is installed on this VM
+# at ~/swift (1 Dec 2026), so Swift execution is possible for
+# programs that do not need the runtime; execution is still
+# emit-only until the runtime lands (see _swift_emit_only).
 SWIFTC = _which("swiftc")
 
 
@@ -753,10 +754,14 @@ def _pair_cmds(target: str, server_dir: Path,
             print("SKIP swift: no swiftc found (PATH)")
             return None
         # Plain program: swiftc compiles the bin directly.
+        # `-parse-as-library`: without it a plain `swiftc`
+        # treats the files as top-level code and rejects the
+        # emitter's `@main` struct (CI run 46574810825).
         for d, stem in ((server_dir, _PAIR_SERVER),
                         (client_dir, _PAIR_CLIENT)):
             c = subprocess.run(
-                [SWIFTC, *[str(p) for p in d.glob("*.swift")], "-o",
+                [SWIFTC, "-parse-as-library",
+                 *[str(p) for p in d.glob("*.swift")], "-o",
                  str(d / stem)],
                 capture_output=True, text=True, cwd=d)
             if c.returncode != 0:
@@ -1098,10 +1103,13 @@ def run_conformance(target: str = "py", only: str | None = None) -> int:
             elif target == "swift":
                 # Plain program: swiftc compiles the bin directly;
                 # `newr_rt.swift` resolves from the same directory.
+                # `-parse-as-library`: without it a plain `swiftc`
+                # treats the files as top-level code and rejects
+                # the emitter's `@main` struct (CI run 46574810825).
                 swift_files = [str(p) for p in Path(d).glob("*.swift")]
                 c = subprocess.run(
-                    [SWIFTC, *swift_files, "-o",
-                     str(Path(d) / path.stem)],
+                    [SWIFTC, "-parse-as-library", *swift_files,
+                     "-o", str(Path(d) / path.stem)],
                     capture_output=True, text=True, cwd=d)
                 if c.returncode != 0:
                     print(f"FAIL {path.name}: swiftc exit "
