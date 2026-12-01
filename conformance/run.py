@@ -44,6 +44,7 @@ GOLDEN_DIR_CS = ROOT / "goldens" / "cs"
 GOLDEN_DIR_RS = ROOT / "goldens" / "rs"
 GOLDEN_DIR_KT = ROOT / "goldens" / "kt"
 GOLDEN_DIR_DART = ROOT / "goldens" / "dart"
+GOLDEN_DIR_SWIFT = ROOT / "goldens" / "swift"
 
 # Tool lookup: this runner is a standalone script, so it cannot
 # import `compiler/toolfind.py`; the spelling rule below is a copy
@@ -112,6 +113,28 @@ _DART_HOME = Path(os.environ["DART_HOME"]) \
     if os.environ.get("DART_HOME") else (Path.home() / "dart-sdk")
 DART = _which("dart", path=str(_DART_HOME / "dart-sdk" / "bin")) \
     or _which("dart")
+
+# Toolchain (Swift): swiftc lives in /usr/bin on macOS (Xcode
+# Command Line Tools) or in the Swift.org toolchain's usr/bin on
+# Linux; otherwise the PATH. Swift 6.2 is installed on this VM
+# at ~/swift (1 Dec 2026), so Swift execution is possible for
+# programs that do not need the runtime; execution is still
+# emit-only until the runtime lands (see _swift_emit_only).
+SWIFTC = _which("swiftc")
+
+
+def _swift_emit_only() -> str | None:
+    """Why Swift execution is unavailable, or None when it can run.
+    The runtime file is missing (the Swift runtime is pending) or
+    swiftc is missing (no Swift toolchain on this machine). In
+    emit-only mode the runner still builds every program - an
+    emitter regression fails the run - but it does not compile or
+    execute anything."""
+    if not (ROOT / "compiler" / "newr_rt.swift").exists():
+        return "no Swift runtime (compiler/newr_rt.swift missing)"
+    if SWIFTC is None:
+        return "no swiftc found (PATH)"
+    return None
 
 # JDBC driver jars (M8a): a `db.*` program needs sqlite-jdbc on the
 # runtime classpath (compiling needs only java.sql, which is in the
@@ -258,26 +281,41 @@ GOLDENS_DART = {
                          ["hello_api_client.dart"]),
 }
 
+# The Swift twin of GOLDENS: the same sources, `.swift` outputs.
+# Bot programs (hello_bot, shop, showcase) are NOT goldens for
+# Swift - the Swift bot emitter is pending (SwiftDisc), so they
+# fail cleanly at _emit_bot_file. The main file is `<stem>.swift`
+# (the entry point is an `@main` struct), so every golden has a
+# distinct name and none collide.
+GOLDENS_SWIFT = {
+    "hello": ("examples/hello.newr", ["hello.swift"]),
+    "shop_items": ("examples/shop_items.newr", ["shop_items.swift"]),
+    "todo": ("examples/todo.newr", ["todo.swift"]),
+    "hello_api_client": ("examples/hello_api_client.newr",
+                         ["hello_api_client.swift"]),
+}
+
 _SUFFIX = {"py": ".py", "js": ".js", "java": ".java", "cs": ".cs",
-           "rs": ".rs", "kt": ".kt", "dart": ".dart"}
+           "rs": ".rs", "kt": ".kt", "dart": ".dart", "swift": ".swift"}
 _RT_SRC = {"py": "newr_rt.py", "js": "newr_rt.js",
            "java": "newr_rt.java", "cs": "newr_rt.cs",
            "rs": "newr_rt.rs", "kt": "newr_rt.kt",
-           "dart": "newr_rt.dart"}
+           "dart": "newr_rt.dart", "swift": "newr_rt.swift"}
 # The runtime's file name next to the output (Java renames on copy,
 # K1; the others keep their name).
 _RT_COPY = {"py": "newr_rt.py", "js": "newr_rt.js",
             "java": "NewrRt.java", "cs": "newr_rt.cs",
             "rs": "newr_rt.rs", "kt": "newr_rt.kt",
-            "dart": "newr_rt.dart"}
+            "dart": "newr_rt.dart", "swift": "newr_rt.swift"}
 _GOLDENS_BY_TARGET = {"py": GOLDENS, "js": GOLDENS_JS,
                       "java": GOLDENS_JAVA, "cs": GOLDENS_CS,
                       "rs": GOLDENS_RS, "kt": GOLDENS_KT,
-                      "dart": GOLDENS_DART}
+                      "dart": GOLDENS_DART, "swift": GOLDENS_SWIFT}
 _GOLDEN_DIR_BY_TARGET = {"py": GOLDEN_DIR, "js": GOLDEN_DIR_JS,
                          "java": GOLDEN_DIR_JAVA, "cs": GOLDEN_DIR_CS,
                          "rs": GOLDEN_DIR_RS, "kt": GOLDEN_DIR_KT,
-                         "dart": GOLDEN_DIR_DART}
+                         "dart": GOLDEN_DIR_DART,
+                         "swift": GOLDEN_DIR_SWIFT}
 
 
 #: Cleanup retry window for _tempdir: 10 tries, 1s apart (10s
@@ -496,7 +534,7 @@ def _build_to_temp(source: Path, target: str = "py") -> dict[str, str]:
         for p in Path(d).rglob(f"*{suffix}"):
             if p.name in ("newr_rt.py", "newr_rt.js", "newr_rt.java",
                           "NewrRt.java", "newr_rt.cs", "newr_rt.rs",
-                          "newr_rt.kt", "newr_rt.dart"):
+                          "newr_rt.kt", "newr_rt.dart", "newr_rt.swift"):
                 continue
             files[p.name] = p.read_text(encoding="utf-8")
         if target == "cs":
@@ -711,6 +749,26 @@ def _pair_cmds(target: str, server_dir: Path,
                   "(DART_HOME / ~/dart-sdk / PATH)")
             return None
         return ([DART, server_main], [DART, client_main], None)
+    if target == "swift":
+        if SWIFTC is None:
+            print("SKIP swift: no swiftc found (PATH)")
+            return None
+        # Plain program: swiftc compiles the bin directly.
+        # `-parse-as-library`: without it a plain `swiftc`
+        # treats the files as top-level code and rejects the
+        # emitter's `@main` struct (CI run 46574810825).
+        for d, stem in ((server_dir, _PAIR_SERVER),
+                        (client_dir, _PAIR_CLIENT)):
+            c = subprocess.run(
+                [SWIFTC, "-parse-as-library",
+                 *[str(p) for p in d.glob("*.swift")], "-o",
+                 str(d / stem)],
+                capture_output=True, text=True, cwd=d)
+            if c.returncode != 0:
+                raise RuntimeError(f"swiftc exit {c.returncode}\n"
+                                   f"{c.stderr}")
+        return ([str(server_dir / _PAIR_SERVER)],
+                [str(client_dir / _PAIR_CLIENT)], None)
     # cs
     if DOTNET is None:
         print("SKIP cs: no dotnet found "
@@ -756,6 +814,14 @@ def _run_http_pair(target: str) -> int:
     except RuntimeError as exc:
         print(f"FAIL {_PAIR_CLIENT}.newr (pair): {exc}")
         return 1
+    if target == "swift":
+        reason = _swift_emit_only()
+        if reason is not None:
+            # Emission succeeded for both halves; execution is
+            # unavailable, so the pair counts as emit-only.
+            print(f"ok {_PAIR_SERVER}.newr (pair, emit only - {reason})")
+            print(f"ok {_PAIR_CLIENT}.newr (pair, emit only - {reason})")
+            return 0
     rt_src = _RT_SRC[target]
     rt_copy = _RT_COPY[target]
     rt_text = (ROOT / "compiler" / rt_src).read_text(encoding="utf-8")
@@ -877,6 +943,14 @@ def run_conformance(target: str = "py", only: str | None = None) -> int:
         files = _build_to_temp(Path(str(path.relative_to(ROOT))),
                                target=target)
         main = path.stem + suffix
+        if target == "swift":
+            reason = _swift_emit_only()
+            if reason is not None:
+                # Emission succeeded (the build above would have
+                # raised on an emitter failure); execution is
+                # unavailable, so the program counts as emit-only.
+                print(f"ok {path.name} (emit only - {reason})")
+                continue
         with _tempdir() as d:
             for name, text in files.items():
                 (Path(d) / name).write_text(text, encoding="utf-8")
@@ -1026,6 +1100,25 @@ def run_conformance(target: str = "py", only: str | None = None) -> int:
                     r = _run([DART, str(Path(d) / main)],
                              capture_output=True, text=True,
                              cwd=d)
+            elif target == "swift":
+                # Plain program: swiftc compiles the bin directly;
+                # `newr_rt.swift` resolves from the same directory.
+                # `-parse-as-library`: without it a plain `swiftc`
+                # treats the files as top-level code and rejects
+                # the emitter's `@main` struct (CI run 46574810825).
+                swift_files = [str(p) for p in Path(d).glob("*.swift")]
+                c = subprocess.run(
+                    [SWIFTC, "-parse-as-library", *swift_files,
+                     "-o", str(Path(d) / path.stem)],
+                    capture_output=True, text=True, cwd=d)
+                if c.returncode != 0:
+                    print(f"FAIL {path.name}: swiftc exit "
+                          f"{c.returncode}\n{c.stderr}")
+                    failures += 1
+                    continue
+                r = _run([str(Path(d) / path.stem)],
+                         capture_output=True, text=True,
+                         cwd=d)
             else:  # cs
                 if DOTNET is None:
                     print("SKIP cs: no dotnet found "
@@ -1131,7 +1224,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="regenerate goldens for the target")
     parser.add_argument("--target", default="py",
                         choices=("py", "js", "java", "cs", "rs", "kt",
-                                 "dart"),
+                                 "dart", "swift"),
                         help="target to build/run (default py)")
     parser.add_argument("--only", metavar="NAME",
                         help="with --bless, regenerate one golden; "

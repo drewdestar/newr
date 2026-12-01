@@ -559,7 +559,7 @@ class TestCLI(unittest.TestCase):
             expected = {"py": "main.py", "js": "main.js",
                         "java": "main.java", "cs": "main.cs",
                         "rs": "main.rs", "kt": "main.kt",
-                        "dart": "main.dart"}
+                        "dart": "main.dart", "swift": "main.swift"}
             for target, outfile in expected.items():
                 result = _run_cli("build", str(demo / "main.newr"),
                                   "--target", target)

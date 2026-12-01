@@ -109,15 +109,15 @@ TEST_TIMEOUT_SECONDS = 120
 TEST_PREFIX = "test_"
 
 _SUFFIX = {"py": ".py", "js": ".js", "java": ".java", "cs": ".cs",
-           "rs": ".rs", "kt": ".kt", "dart": ".dart"}
+           "rs": ".rs", "kt": ".kt", "dart": ".dart", "swift": ".swift"}
 _RT_SRC = {"py": "newr_rt.py", "js": "newr_rt.js",
            "java": "newr_rt.java", "cs": "newr_rt.cs",
            "rs": "newr_rt.rs", "kt": "newr_rt.kt",
-           "dart": "newr_rt.dart"}
+           "dart": "newr_rt.dart", "swift": "newr_rt.swift"}
 _RT_COPY = {"py": "newr_rt.py", "js": "newr_rt.js",
             "java": "NewrRt.java", "cs": "newr_rt.cs",
             "rs": "newr_rt.rs", "kt": "newr_rt.kt",
-            "dart": "newr_rt.dart"}
+            "dart": "newr_rt.dart", "swift": "newr_rt.swift"}
 
 
 class TestUsageError(Exception):
@@ -356,6 +356,8 @@ def _emit_to_dir(program: A.Program, main_path: Path, target: str,
         from .emitter_kt import EmitterError, emit_program
     elif target == "dart":
         from .emitter_dart import EmitterError, emit_program
+    elif target == "swift":
+        from .emitter_swift import EmitterError, emit_program
     else:
         from .emitter import EmitterError, emit_program
     sources = {}
@@ -366,7 +368,7 @@ def _emit_to_dir(program: A.Program, main_path: Path, target: str,
         except (OSError, UnicodeDecodeError):
             sources[name] = ""
     try:
-        if target in ("java", "cs", "rs", "kt", "dart"):
+        if target in ("java", "cs", "rs", "kt", "dart", "swift"):
             result = emit_program(program, main_path=str(main_path),
                                   sources=sources, line_comments=False,
                                   output_stem=None)
@@ -386,6 +388,16 @@ def _emit_to_dir(program: A.Program, main_path: Path, target: str,
     if result.uses_rt:
         rt_name = _RT_SRC[target]
         rt_copy = _RT_COPY[target]
+        # A missing runtime is a clean environment error, never a
+        # traceback: Swift's runtime does not exist yet
+        # (compiler/newr_rt.swift is pending), so a Swift program
+        # that uses it cannot run until it lands.
+        if not (Path(__file__).parent / rt_name).exists():
+            raise TestEnvError(
+                f"cannot run target {target}: the runtime "
+                f"{rt_name} is missing from compiler/; the "
+                f"program uses it, so it cannot run until the "
+                f"runtime is written")
         try:
             import importlib.resources as _res
             rt_text = (_res.files("compiler") / rt_name
@@ -475,6 +487,16 @@ def _run_command(target: str, out_dir: Path, main_file: str,
                                        out_dir.glob("*.kt")],
                            "-include-runtime", "-d", str(jar)])
         return [java, "-jar", str(jar)], None, {}
+    if target == "swift":
+        swiftc = _tool_or_error("swiftc", "SWIFT_HOME",
+                                "swift/usr/bin",
+                                "swiftc (Swift toolchain)")
+        binary = out_dir / stem
+        _compile(out_dir, [swiftc, "-parse-as-library",
+                           *[str(p) for p in
+                             out_dir.glob("*.swift")],
+                           "-o", str(binary)])
+        return [str(binary)], None, {}
     # dart
     dart = _tool_or_error("dart", "DART_HOME",
                           "dart-sdk/dart-sdk/bin", "dart")
