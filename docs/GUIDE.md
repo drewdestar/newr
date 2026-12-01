@@ -135,6 +135,7 @@ Strings use double quotes only. Interpolation puts any expression
 inside `{...}`:
 
 ```newr
+let name = "World"
 print "Hello, {name}!"
 ```
 
@@ -202,6 +203,7 @@ Closures capture by value, a snapshot at creation.
 `if`, `elif`, `else`, `for`, `while`, `break`, `continue`, `pass`:
 
 ```newr
+let nums: list[int] = [1, 2, 3, 4, 5]
 let total: int = 0
 let i: int = 0
 while i < len(nums):
@@ -220,6 +222,12 @@ A `match` on an enum is exhaustiveness checked: every variant must be
 covered, or a `_` arm must be present.
 
 ```newr
+enum Shape:
+  Circle(radius: float)
+  Rect(width: float, height: float)
+
+let shape: Shape = Shape.Circle(radius: 2.0)
+
 match shape:
   Shape.Circle(radius: r):
     print "A circle of radius {r}"
@@ -230,6 +238,7 @@ match shape:
 The ternary is C-style, `cond ? a : b`:
 
 ```newr
+let total: int = 42
 let label: str = total > 10 ? "big" : "small"
 ```
 
@@ -242,10 +251,15 @@ into the plain call form, so `nums |> double_all` becomes
 nullable value:
 
 ```newr
+struct User:
+  name: str
+
 let nick: str? = none
 let fallback: str = nick ?? "no nickname"
 let u: User? = none
-let n: str? = u?.name
+let n: str = u?.name ?? "no user"
+print fallback
+print n
 ```
 
 ### 3.5 Collections
@@ -367,7 +381,7 @@ pub fn hello(name: str) -> str:
 
 `main.newr`:
 
-```newr
+```
 import "greetings.newr"
 
 print greetings.hello("world")
@@ -756,7 +770,7 @@ Examples, each verified against the compiler:
 
 Tab indentation:
 
-```newr
+```
 let x = 1
 	print x
 ```
@@ -767,7 +781,7 @@ error[E_TAB_INDENT]: tab indentation is not allowed; use spaces
 
 Three spaces instead of two:
 
-```newr
+```
 let x = 1
    print x
 ```
@@ -778,7 +792,7 @@ error[E_BAD_INDENT]: expected 2 spaces of indentation, got 3
 
 Adding an `int` and a `float`:
 
-```newr
+```
 let x: int = 1 + 2.5
 ```
 
@@ -790,7 +804,7 @@ Fix it with an explicit conversion: `let x: float = float(1) + 2.5`.
 
 An empty list with no annotation:
 
-```newr
+```
 let xs = []
 ```
 
@@ -802,7 +816,7 @@ Fix it: `let xs: list[int] = []`.
 
 Mixed element types:
 
-```newr
+```
 let xs = [1, "two"]
 ```
 
@@ -812,7 +826,7 @@ error[E2003]: all elements of a list must have the same type
 
 A non-`bool` condition:
 
-```newr
+```
 if 1:
   print "x"
 ```
@@ -823,7 +837,7 @@ error[E2004]: `if` condition must be `bool`
 
 A `match` that misses a variant:
 
-```newr
+```
 enum Color:
   Red
   Green
@@ -845,7 +859,7 @@ Fix it by adding the `Blue` arm, or a `_` arm.
 
 An undefined name:
 
-```newr
+```
 print nosuchname
 ```
 
@@ -855,7 +869,7 @@ error[E3001]: undefined name `nosuchname`
 
 Using a name another module did not export:
 
-```newr
+```
 import "mod/helper.newr"
 
 print helper.secret()
