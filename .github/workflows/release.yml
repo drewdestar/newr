@@ -1,0 +1,82 @@
+# Release to PyPI (trusted publishing, no API token anywhere).
+#
+# How a release happens:
+#   1. The version in compiler/__init__.py is bumped (single source).
+#   2. A tag vX.Y.Z is pushed (e.g. `git tag v0.2.0 && git push origin v0.2.0`).
+#   3. This workflow builds the sdist + wheel, checks the tag matches
+#      the package version, and publishes to PyPI via OIDC.
+#
+# One-time setup on pypi.org (by the project owner, not in this repo):
+#   - Create the project once, or better: add a PENDING trusted
+#     publisher for project "newr-lang", owner "drewdestar", repo
+#     "newr", workflow file "release.yml", environment "pypi".
+#   - The first publish creates the project; later publishes must
+#     match the same publisher. No token is stored in GitHub secrets.
+#
+# Safety: the job fails unless the tag (vX.Y.Z) equals the version
+# in compiler/__init__.py, so a mistyped tag can never publish a
+# version the code does not claim to be.
+
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  build:
+    name: build sdist + wheel
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check the tag matches the package version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          version="$(python -c 'import compiler; print(compiler.__version__)')"
+          echo "tag: $tag, package version: $version"
+          test "$tag" = "$version" || { echo "tag v$tag does not match package version $version"; exit 1; }
+
+      - name: Build distributions
+        run: |
+          python -m pip install --upgrade build
+          python -m build
+
+      - name: Check distributions
+        run: |
+          python -m pip install --upgrade twine
+          python -m twine check dist/*
+
+      - name: Upload distributions
+        uses: actions/upload-artifact@v4
+        with:
+          name: newr-dist
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    name: publish to PyPI
+    needs: build
+    runs-on: ubuntu-latest
+    environment: pypi
+    steps:
+      - name: Download distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: newr-dist
+          path: dist/
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1

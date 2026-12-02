@@ -30,7 +30,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "newr-lang"
 dynamic = ["version"]
-description = "newr is a general-purpose programming language: one readable source, seven readable outputs"
+description = "newr is a general-purpose programming language: one readable source, eight readable outputs"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
