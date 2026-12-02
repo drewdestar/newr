@@ -191,8 +191,26 @@ jobs:
       # This artifact is what the zipapp-diff matrix job downloads on
       # every OS — a .pyz built on Linux must run unchanged on
       # Windows/macOS.
+      #
+      # The .pyz is built from a staging dir holding ONLY the entry
+      # point plus the compiler package. Zipping the repo root
+      # (`python -m zipapp .`) also packed .git, the stress corpus,
+      # dist/, benchmarks and docs into the artifact: a 64 MB .pyz
+      # that killed the build-zipapp job on main (run 46756610239,
+      # failed in the Build zipapp step; the job's runner died
+      # mid-build). The staged .pyz is 3.7 MB and behaves identically:
+      # same `check` verdicts on all four examples, same `build`
+      # output for every target (verified locally, 2 Dec 2026).
       - name: Build zipapp
-        run: python -m zipapp . -o newr.pyz -p "/usr/bin/env python3"
+        run: |
+          rm -rf .pyz-stage
+          mkdir .pyz-stage
+          cp __main__.py .pyz-stage/
+          cp -r compiler .pyz-stage/
+          find .pyz-stage -name __pycache__ -type d -exec rm -rf {} + 2>/dev/null || true
+          python -m zipapp .pyz-stage -o newr.pyz -p "/usr/bin/env python3"
+          rm -rf .pyz-stage
+          ls -la newr.pyz
 
       - name: Upload zipapp artifact
         uses: actions/upload-artifact@v4
