@@ -58,22 +58,23 @@ One front end serves every target. The lexer, parser, resolver, and checker run 
 | Rust | serenity 0.12.5, poise 0.7.1 | Done in M5 |
 | Kotlin | Kord 0.18.1 | Done in M5 |
 | Dart | nyxx 6.9.1 | Done in M5 |
+| Swift | — | Core emitter done (PR #11); no runtime yet, emit-only; bot programs not yet supported |
 
 ## The language, briefly
 
 - Types: `int` (signed 64-bit, checked overflow is a runtime error), `float` (IEEE-754 binary64), `str`, `bool`, `list[T]`, `dict[K, V]`, and more. Nullability is spelled `T?` (for example `str?`); the null value is `none`.
 - No implicit numeric coercion: `int` does not convert to `float` implicitly, use `float(x)`. On ints, `/` truncates toward zero, `%` takes the sign of the dividend, and division by zero is a runtime error.
 - `while`, recursion, closures and lambdas, ternary `cond ? a : b`, `?.` / `??`, pipeline `|>` (the piped value becomes the first argument: `a |> f(b)` is `f(a, b)`), typed enums, a core `match` statement, runtime-only `requires` / `ensures` contracts, statement-level `?` propagation, `try` blocks returning `Result[T, error]`, `try` / `catch` / `finally`, `pub` visibility, and qualified imports (`import "shop_items.newr"` binds the module under its file stem; call it as `shop_items.price_of(...)`).
-- The `discord` module holds the bot surface: `bot` / `command` / `event` declarations, `store` / economy operations, `strings` blocks + `t()`, `task`, and embeds. Bot blocks implicitly import it. General programs use `file` I/O for persistence in v1; a general `db` module is planned for v1.1.
+- The `discord` module holds the bot surface: `bot` / `command` / `event` declarations, `store` / economy operations, `strings` blocks + `t()`, `task`, and embeds. Bot blocks implicitly import it. General programs persist with the `db` module (SQLite), `file` I/O, or the `http` module (server + fetch); `json` encode/decode and the `ui` module round out full-stack programs (M8).
 
 See [SPEC.md](SPEC.md) for the full specification.
 
 ## Verification
 
-Numbers from the M6 verification (suite, conformance):
+Numbers from the M9 verification (suite, conformance):
 
-- Full suite: 1209 tests, passing in system Python and in a fresh virtual environment.
-- Conformance: 79/79 on each of the seven targets (py, js, java, cs, rs, kt, dart).
+- Full suite: 1576 tests, passing in system Python.
+- Conformance: 101/101 on each of the seven targets that execute programs (py, js, java, cs, rs, kt, dart). Swift is emit-only for now: all 101 programs emit, but none run yet, because the Swift runtime (`compiler/newr_rt.swift`) is not built.
 
 ## Usage
 
@@ -82,7 +83,7 @@ New to newr? Start with the [usage guide](docs/GUIDE.md).
 ```sh
 ./newr check <file.newr>                                # parse, resolve, check; writes nothing
 ./newr build --check <file.newr>                         # same checks; writes nothing
-./newr build --target py|js|java|cs|rs|kt|dart <file.newr> # emit readable code for the target
+./newr build --target py|js|java|cs|rs|kt|dart|swift <file.newr> # emit readable code for the target
 ./newr build --target py -o <out.py> <file.newr>         # emit to a file of your choice
 ./newr fmt <file.newr>                                   # rewrite in canonical form (see `newr help fmt`)
 ./newr fix <file.newr>                                   # apply safe fixes for errors that have one (see `newr help fix`)
@@ -114,7 +115,7 @@ python3 -m zipapp . -o newr.pyz
 python3 newr.pyz check examples/hello.newr
 ```
 
-Planned alongside the PyPI release: a pipx install, GitHub Releases, and a PowerShell installer.
+Planned alongside the PyPI release: a pipx install, GitHub Releases, and a PowerShell installer. The release workflow is ready (`.github/workflows/release.yml`, PyPI trusted publishing, no token); the one-time PyPI trusted-publisher setup is still pending.
 
 ## Status
 
@@ -125,6 +126,9 @@ Planned alongside the PyPI release: a pipx install, GitHub Releases, and a Power
 - M4: Java and C# emitters complete - suite 902/902, conformance 74/74 on all four targets (py, js, java, cs), cold re-evaluation CLEAN.
 - M5: Rust, Kotlin, and Dart emitters complete, suite 963/963, conformance 74/74 on all seven targets (py, js, java, cs, rs, kt, dart), cold re-evaluation CLEAN.
 - M6: the toolchain, `newr fmt` (canonical formatting), `newr init` (project scaffold + `newr.json`), `newr test` (test functions and test blocks), `newr fix` (safe E3001 renames), `newr docs` (generated docs from `///` comments). Suite 1209/1209, conformance 79/79 on all seven targets. Version 0.2.0.
+- M7: run anywhere — standalone one-file binary (PyInstaller, built by CI on Linux, macOS and Windows), single-file zipapp, and the browser playground proven with the real compiler. Design and proof in docs/run-anywhere.md.
+- M8: full-stack — `db` (SQLite), `http` (server + fetch), `json`, and `ui` modules on all seven targets; `newr.json` manifest keys and `newr build --app` packaging; the five-file shop app (shared types, view, backend, js frontend, py frontend). Suite 1536/1536, conformance 101/101 on all seven targets.
+- M9: fix round — emitter bugs (rs, cs, kt, dart), imported `pub const`, qualified types (`module.Type`), per-thread SQLite connections on py; the CI workflow fix that turned the matrix green. Swift lands as the eighth target (PR #11, core emitter; no runtime yet, so Swift programs emit but don't run; bot programs not yet supported).
 
 Verification runs in CI on every pull request.
 
@@ -143,7 +147,7 @@ docs/              error index and diagrams
 
 ## Unverified
 
-- Windows and macOS execution is UNVERIFIED. This project is developed on Linux only; Windows and macOS support will be proven by the CI matrix (ubuntu-latest, macos-latest, windows-latest) once it has run green on all three OSes. It has not run yet.
+- Windows and macOS execution is proven by the CI matrix (ubuntu-latest, macos-latest, windows-latest), which runs green on all three OSes.
 - Performance numbers are measured on Linux only, per milestone (benchmarks B1-B7, see `benchmarks/`). Nothing is claimed for other OSes.
 
 ## License
