@@ -97,6 +97,39 @@ struct Point: Equatable, Hashable, CustomStringConvertible {
     }
 }
 
+/// A db row with a nullable field (NULL maps to none there).
+struct NoteRow: Equatable, Hashable, CustomStringConvertible {
+    let id: Int64
+    let note: String?
+    var description: String {
+        "NoteRow(id: \(NewrRt.toStr(id)), note: \(NewrRt.toStr(note)))"
+    }
+}
+
+/// The http request/response structs (SPEC 12.6 field shapes),
+/// for the M9b live-server test. Plain structs, like the ones
+/// the emitter generates: no Equatable/Hashable (their dict
+/// fields are classes, not values).
+struct HttpRequest: CustomStringConvertible {
+    let method: String
+    let path: String
+    let headers: NewrRt.Dict<String>
+    let body: String
+    let query: NewrRt.Dict<String>
+    var description: String {
+        "HttpRequest(\(method) \(path))"
+    }
+}
+
+struct HttpResponse: CustomStringConvertible {
+    let status: Int64
+    let headers: NewrRt.Dict<String>
+    let body: String
+    var description: String {
+        "HttpResponse(\(status))"
+    }
+}
+
 @main
 struct RtChecks {
     static func main() {
@@ -928,6 +961,198 @@ struct RtChecks {
             _ = try throwsCode(
                 { _ = try NewrRt.dictIndex(d, "missing") },
                 "KeyError")
+        }
+
+#if canImport(SQLite3) || canImport(CSQLite)
+        // ------------------------------------------------ db (M9b)
+        try check("db open/exec/query/last_id") {
+            let h = try NewrRt.dbOpen(":memory:")
+            _ = try NewrRt.dbExec(h, "CREATE TABLE todos (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, done INTEGER NOT NULL, score REAL NOT NULL)", [])
+            let n = try NewrRt.dbExec(h, "INSERT INTO todos (title, done, score) VALUES (?, ?, ?)", ["beli susu", false, 1.5])
+            try eq(n, Int64(1), "db exec rows affected")
+            try eq(NewrRt.dbLastId(h), Int64(1), "db last_id")
+            let rows = try NewrRt.dbQuery(h, "SELECT id, title, done FROM todos", [], ["id", "title", "done"], ["int", "str", "bool"])
+            try eq(rows.count, 1, "db query row count")
+            let todo = Todo(id: rows[0][0] as! Int64, title: rows[0][1] as! String, done: rows[0][2] as! Bool)
+            try eq(todo, Todo(id: 1, title: "beli susu", done: false), "db query row values")
+            let scored = try NewrRt.dbQuery(h, "SELECT score FROM todos", [], ["score"], ["float"])
+            try eq(scored[0][0] as! Double, 1.5, "db query float")
+            try NewrRt.dbClose(h)
+        }
+        try check("db bind int literal and variable") {
+            let h = try NewrRt.dbOpen(":memory:")
+            _ = try NewrRt.dbExec(h, "CREATE TABLE t (a INTEGER, b INTEGER)", [])
+            let seven: Int64 = 7
+            _ = try NewrRt.dbExec(h, "INSERT INTO t (a, b) VALUES (?, ?)", [1, seven])
+            let rows = try NewrRt.dbQuery(h, "SELECT a, b FROM t", [], ["a", "b"], ["int", "int"])
+            try eq(rows[0][0] as! Int64, Int64(1), "db int literal binds as int")
+            try eq(rows[0][1] as! Int64, Int64(7), "db int64 variable binds as int")
+            try NewrRt.dbClose(h)
+        }
+        try check("db transactions commit and rollback") {
+            let h = try NewrRt.dbOpen(":memory:")
+            _ = try NewrRt.dbExec(h, "CREATE TABLE t (v TEXT)", [])
+            try NewrRt.dbBegin(h)
+            _ = try NewrRt.dbExec(h, "INSERT INTO t (v) VALUES (?)", ["kept"])
+            try NewrRt.dbCommit(h)
+            try NewrRt.dbBegin(h)
+            _ = try NewrRt.dbExec(h, "INSERT INTO t (v) VALUES (?)", ["gone"])
+            try NewrRt.dbRollback(h)
+            let rows = try NewrRt.dbQuery(h, "SELECT v FROM t", [], ["v"], ["str"])
+            try eq(rows.count, 1, "db rollback drops the row")
+            try eq(rows[0][0] as! String, "kept", "db commit keeps the row")
+            try NewrRt.dbClose(h)
+        }
+        try check("db nullable field and missing column") {
+            let h = try NewrRt.dbOpen(":memory:")
+            _ = try NewrRt.dbExec(h, "CREATE TABLE notes (id INTEGER, note TEXT)", [])
+            _ = try NewrRt.dbExec(h, "INSERT INTO notes (id) VALUES (?)", [1])
+            let rows = try NewrRt.dbQuery(h, "SELECT id, note FROM notes", [], ["id", "note"], ["int", "str?"])
+            let note = NoteRow(id: rows[0][0] as! Int64, note: rows[0][1] as! String?)
+            try eq(note, NoteRow(id: 1, note: nil), "db NULL into nullable field")
+            _ = try throwsCode(
+                { _ = try NewrRt.dbQuery(h, "SELECT id FROM notes", [], ["id", "note"], ["int", "str?"]) },
+                nil)
+            _ = try throwsCode(
+                { _ = try NewrRt.dbQuery(h, "SELECT id, note FROM notes", [], ["id", "note"], ["int", "str"]) },
+                nil)
+            try NewrRt.dbClose(h)
+        }
+        try check("db errors: bad sql, unknown handle, double begin") {
+            let h = try NewrRt.dbOpen(":memory:")
+            _ = try throwsCode(
+                { _ = try NewrRt.dbExec(h, "NOT SQL AT ALL", []) },
+                nil)
+            try NewrRt.dbBegin(h)
+            _ = try throwsCode({ try NewrRt.dbBegin(h) }, nil)
+            try NewrRt.dbRollback(h)
+            try NewrRt.dbClose(h)
+            _ = try throwsCode(
+                { _ = try NewrRt.dbExec(h, "SELECT 1", []) },
+                nil)
+            _ = try throwsCode({ try NewrRt.dbClose(h) }, nil)
+            _ = try throwsCode(
+                { _ = try NewrRt.dbExec(9999, "SELECT 1", []) },
+                nil)
+        }
+        try check("db file-backed open creates and persists") {
+            let dir = FileManager.default.temporaryDirectory
+            let path = dir.appendingPathComponent(
+                "rtchecks-m9b-\(Int64.random(in: 0...Int64.max)).db").path
+            let h = try NewrRt.dbOpen(path)
+            _ = try NewrRt.dbExec(h, "CREATE TABLE t (v TEXT)", [])
+            _ = try NewrRt.dbExec(h, "INSERT INTO t (v) VALUES (?)", ["saved"])
+            try NewrRt.dbClose(h)
+            try ok(FileManager.default.fileExists(atPath: path),
+                   "db file created on open")
+            let h2 = try NewrRt.dbOpen(path)
+            let rows = try NewrRt.dbQuery(h2, "SELECT v FROM t", [], ["v"], ["str"])
+            try eq(rows[0][0] as! String, "saved", "db file persists across open")
+            try NewrRt.dbClose(h2)
+            try? FileManager.default.removeItem(atPath: path)
+        }
+#endif
+
+        // ------------------------------------------------ http (M9b)
+        try check("http query decode and parse") {
+            try eq(NewrRt._queryDecode("a+b"), "a b", "query + is a space")
+            try eq(NewrRt._queryDecode("c%20d"), "c d", "query %20 decodes")
+            try eq(NewrRt._queryDecode("100%25"), "100%", "query %25 decodes")
+            try eq(NewrRt._queryDecode("bad%2"), "bad%2", "query bad % stays literal")
+            try eq(NewrRt._queryDecode("bad%zz"), "bad%zz", "query bad hex stays literal")
+            try eq(NewrRt._queryDecode("%C3%A9"), "\u{00E9}", "query UTF-8 % decodes")
+            let q = NewrRt._parseQuery("id=7&name=a+b&name=c%20d&flag")
+            try eq(q.get("id"), "7", "query id")
+            try eq(q.get("name"), "c d", "query last value wins")
+            try eq(q.get("flag"), "", "query bare key is empty")
+            try eq(NewrRt._parseQuery("").count, 0, "query empty")
+        }
+        try check("http route validation") {
+            _ = try throwsCode(
+                { try NewrRt.httpRoute("fetch", "/x", { (_: HttpRequest) throws -> HttpResponse in HttpResponse(status: 200, headers: NewrRt.Dict<String>(), body: "") }, ["struct", { (_: [Any?]) -> Any? in nil }, []]) },
+                nil)
+            _ = try throwsCode(
+                { try NewrRt.httpRoute("GET", "no-slash", { (_: HttpRequest) throws -> HttpResponse in HttpResponse(status: 200, headers: NewrRt.Dict<String>(), body: "") }, ["struct", { (_: [Any?]) -> Any? in nil }, []]) },
+                nil)
+        }
+        try check("http fetch validation") {
+            let shape: Any? = ["struct", { (vals: [Any?]) -> Any? in HttpResponse(status: vals[0] as! Int64, headers: vals[1] as! NewrRt.Dict<String>, body: vals[2] as! String) }, [["status", "int"], ["headers", ["dict", "str"]], ["body", "str"]]]
+            _ = try throwsCode(
+                { _ = try NewrRt.httpGet("ftp://127.0.0.1/x", 10, nil, shape) },
+                nil)
+            _ = try throwsCode(
+                { _ = try NewrRt.httpGet("http://example.com/", 10, nil, shape) },
+                nil)
+            _ = try throwsCode(
+                { _ = try NewrRt.httpGet("https://127.0.0.1/", 10, nil, shape) },
+                nil)
+            _ = try throwsCode(
+                { _ = try NewrRt.httpGet("http://127.0.0.1:9/x", 0, nil, shape) },
+                nil)
+            _ = try throwsCode(
+                { _ = try NewrRt.httpGet("http://user:pass@127.0.0.1/", 10, nil, shape) },
+                nil)
+            _ = try throwsCode(
+                { _ = try NewrRt.httpRequest("FETCH", "http://127.0.0.1/", "", 10, nil, shape) },
+                nil)
+        }
+        try check("http live server and fetch") {
+            let reqShape: Any? = ["struct", { (vals: [Any?]) -> Any? in HttpRequest(method: vals[0] as! String, path: vals[1] as! String, headers: vals[2] as! NewrRt.Dict<String>, body: vals[3] as! String, query: vals[4] as! NewrRt.Dict<String>) }, [["method", "str"], ["path", "str"], ["headers", ["dict", "str"]], ["body", "str"], ["query", ["dict", "str"]]]]
+            let respShape: Any? = ["struct", { (vals: [Any?]) -> Any? in HttpResponse(status: vals[0] as! Int64, headers: vals[1] as! NewrRt.Dict<String>, body: vals[2] as! String) }, [["status", "int"], ["headers", ["dict", "str"]], ["body", "str"]]]
+            let ping = { (_: HttpRequest) throws -> HttpResponse in
+                HttpResponse(status: 200, headers: NewrRt.Dict<String>(), body: "pong")
+            }
+            let echoQuery = { (req: HttpRequest) throws -> HttpResponse in
+                HttpResponse(status: 200, headers: NewrRt.Dict<String>(), body: try NewrRt.jsonEncode(req.query, ["dict", "str"]))
+            }
+            let echoBody = { (req: HttpRequest) throws -> HttpResponse in
+                HttpResponse(status: 201, headers: NewrRt.Dict<String>(), body: req.body)
+            }
+            try NewrRt.httpRoute("GET", "/ping", ping, reqShape)
+            try NewrRt.httpRoute("GET", "/echo", echoQuery, reqShape)
+            try NewrRt.httpRoute("POST", "/echo", echoBody, reqShape)
+            // A free port: try 18099 upward until a server thread
+            // answers /ping with exactly "pong" (a foreign
+            // listener on the port cannot fake that body).
+            var port = 0
+            for candidate in 18099...18109 {
+                Thread.detachNewThread {
+                    try? NewrRt.httpServe(Int64(candidate))
+                }
+                var up = false
+                for _ in 0..<20 {
+                    Thread.sleep(forTimeInterval: 0.1)
+                    // httpGet returns Any? and try? adds a second
+                    // optional: unwrap both levels before casting.
+                    if let anyResp = try? NewrRt.httpGet(
+                        "http://127.0.0.1:\(candidate)/ping",
+                        2, nil, respShape),
+                       let resp = anyResp as? HttpResponse,
+                       resp.status == 200, resp.body == "pong" {
+                        up = true
+                        break
+                    }
+                }
+                if up {
+                    port = candidate
+                    break
+                }
+            }
+            try ok(port != 0, "http test server came up")
+            let base = "http://127.0.0.1:\(port)"
+            let echoed = try NewrRt.httpGet(base + "/echo?id=7&name=a+b&name=c%20d", 10, nil, respShape) as! HttpResponse
+            try eq(echoed.status, Int64(200), "http echo status")
+            let q = try NewrRt.jsonDecodeDict(echoed.body, ["dict", "str"], { (base: NewrRt._DictBase) throws -> NewrRt.Dict<String> in try NewrRt.Dict<String>(fromBase: base) })
+            try eq(q.get("id"), "7", "http echo query id")
+            try eq(q.get("name"), "c d", "http echo query name last wins")
+            let posted = try NewrRt.httpPost(base + "/echo", "{\"a\":1}", 10, nil, respShape) as! HttpResponse
+            try eq(posted.status, Int64(201), "http post status")
+            try eq(posted.body, "{\"a\":1}", "http post echoes the body")
+            let missing = try NewrRt.httpGet(base + "/nope", 10, nil, respShape) as! HttpResponse
+            try eq(missing.status, Int64(404), "http missing route is 404")
+            try eq(missing.body, "", "http missing route has an empty body")
+            let putMissing = try NewrRt.httpRequest("PUT", base + "/ping", "", 10, nil, respShape) as! HttpResponse
+            try eq(putMissing.status, Int64(404), "http method mismatch is 404, not 405")
         }
     }
 }

@@ -2185,14 +2185,15 @@ Elixir/Ruby/PHP (libraries alive, niche demand). **Not viable:** Crystal,
 Lua, Javacord (dead 2023). **NEVER:** Disnake (CONTRIBUTING bans ALL LLM
 contributions repo-wide, verified verbatim).
 
-**Swift status (4 Dec 2026, M9a - this supersedes the old
+**Swift status (5 Dec 2026, M9b - this supersedes the old
 "re-check ~May 2027" trigger):** the core emitter is complete
-(`compiler/emitter_swift.py`) and the runtime core landed
-(`compiler/newr_rt.swift`, ~2800 lines, Swift 6.2, typechecks with
-0 warnings): it covers everything except `db.*` (SQLite C interop)
-and `http.*` (server + fetch), which land in M9b. Conformance is
-98/101 executed with 0 failures (mod_db + the http pair SKIP until
-M9b), and 4 goldens are pinned (`goldens/swift/`). A `swift-emitter`
+(`compiler/emitter_swift.py`) and the runtime landed in two
+parts: the core in M9a (`compiler/newr_rt.swift`, ~2800 lines,
+Swift 6.2, typechecks with 0 warnings) and `db.*` (SQLite C
+interop) plus `http.*` (server + fetch over raw sockets) in
+M9b. Conformance is 101/101 executed with 0 failures (mod_db
+skips on Windows only, where Swift has no system SQLite), and
+4 goldens are pinned (`goldens/swift/`). A `swift-emitter`
 CI job runs the full suite, the Swift conformance corpus, the
 examples and the goldens on ubuntu/macos/windows with Swift 6.2.
 The bot emitter is NOT built: bot programs fail cleanly with

@@ -1449,6 +1449,66 @@ def _build_emit(args: list[str], *, output: str | None,
             (main_out.parent / rt_copy_name).write_text(
                 rt_text, encoding="utf-8")
             rt_copied = True
+            if target == "swift" and any(
+                    "NewrRt.dbOpen(" in text
+                    for text in result.files.values()):
+                # A `db.*` program needs the CSQLite module map
+                # next to the emitted files (M9b): the runtime
+                # imports CSQLite on Linux, and the user compiles
+                # with `swiftc -parse-as-library -I . *.swift
+                # -lsqlite3`. A missing module map is a WARNING,
+                # like a missing runtime file: the emission
+                # succeeded, but the program cannot compile until
+                # the map is there.
+                import shutil as _shutil
+                _csqlite_src = None
+                try:
+                    _candidate = (_res.files("compiler") / "swift"
+                                  / "CSQLite")
+                    if _candidate.is_dir():
+                        _csqlite_src = _candidate
+                except Exception:
+                    _csqlite_src = None
+                if _csqlite_src is None:
+                    _fallback = (Path(__file__).parent / "swift"
+                                 / "CSQLite")
+                    if _fallback.is_dir():
+                        _csqlite_src = _fallback
+                if _csqlite_src is None:
+                    diagnostics.append(Diagnostic(
+                        span=Span(str(path), 0, 1), code="W1011",
+                        severity="warning",
+                        message="the CSQLite module map "
+                                "(compiler/swift/CSQLite) is missing - "
+                                "the program uses db.*, but it cannot "
+                                "compile without the map",
+                        help="the module map ships with the compiler "
+                             "package; rebuild from the repo"))
+                else:
+                    try:
+                        _dest = main_out.parent / "CSQLite"
+                        if _dest.is_dir():
+                            _shutil.rmtree(_dest)
+                        try:
+                            _shutil.copytree(_csqlite_src, _dest)
+                        except Exception:
+                            # Zipapp (or any non-filesystem
+                            # package): the Traversable is not a
+                            # real directory, so copy the one file
+                            # it holds out by hand.
+                            _dest.mkdir(parents=True, exist_ok=True)
+                            (_dest / "module.modulemap").write_text(
+                                (_csqlite_src / "module.modulemap"
+                                 ).read_text(encoding="utf-8"),
+                                encoding="utf-8")
+                    except Exception as exc:
+                        diagnostics.append(Diagnostic(
+                            span=Span(str(path), 0, 1), code="W1011",
+                            severity="warning",
+                            message="could not copy the CSQLite "
+                                    f"module map: {exc}",
+                            help="copy compiler/swift/CSQLite next to "
+                                 "the emitted files by hand"))
     app_result = None
     if app:
         # SPEC section 22.2: emit first (unchanged, above), then

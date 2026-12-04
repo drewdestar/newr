@@ -16,11 +16,14 @@ library and `@main` is the entry point.)
 
 and the artifact is `<name>` in `dist/<name>-swift/`, runnable
 directly. A `db.*` program links the system SQLite library
-(`-lsqlite3`); that flag is the standard Linux link for the
-system libsqlite3 and matches what the C runtime does, but it is
-NOT verified live yet - `compiler/newr_rt.swift` does not exist,
-so no db program has ever been compiled for Swift, and the first
-db program packaged here is the test for it.
+(`-lsqlite3`) and needs the shipped CSQLite module map
+(`compiler/swift/CSQLite/`, staged next to the sources with
+`-I` at the staging dir): on macOS the runtime uses the
+system `SQLite3` module instead, and on Windows Swift there
+is no system SQLite, so a db program cannot be packaged there
+(the runtime's db section is compiled out and swiftc fails on
+the missing member - the conformance runner skips `mod_db` on
+Windows for the same reason).
 
 The package step stages the emitted files into a scratch dir
 under `SCRATCH_ROOT` (`~/workspace/.newr-app-scratch`, never
@@ -161,10 +164,9 @@ def package_swift(*, app_name: str, emitted_dir: Path,
 
     Compiles every emitted `.swift` file with `swiftc -o <name>`
     and returns the single binary `dist_dir/<name>`. A `db.*`
-    program adds `-lsqlite3` (the system SQLite link; unverified
-    until `compiler/newr_rt.swift` exists - see the module
-    docstring). The staging dir is removed on success and kept
-    on failure for diagnosis.
+    program adds `-I` (the staging dir, which holds the staged
+    `CSQLite/` module map) and `-lsqlite3` (the system SQLite
+    link).
     """
     if not app_name or "/" in app_name or app_name in (".", ".."):
         raise AppPackError(
@@ -214,10 +216,18 @@ def package_swift(*, app_name: str, emitted_dir: Path,
                     f"{COMPILE_COMMAND} failed: cannot stage "
                     f"{source}: {exc}; staging kept at {staging} "
                     f"for diagnosis") from exc
+        uses_db = _uses_db(emitted_dir, emitted_files)
+        if uses_db:
+            # A `db.*` program needs the CSQLite module map next
+            # to the sources (M9b): the runtime imports CSQLite
+            # on Linux, and swiftc finds the module through
+            # `-I <staging>` below. A missing module map is a
+            # build error, not a silent non-db build.
+            _stage_csqlite(staging)
         artifact = _build_plain_binary(
             app_name=app_name, staging=staging,
             swift_files=swift_files,
-            uses_db=_uses_db(emitted_dir, emitted_files),
+            uses_db=uses_db,
             dist_dir=dist_dir)
     except BaseException:
         # Any failure above keeps the staging dir for diagnosis.
@@ -225,6 +235,28 @@ def package_swift(*, app_name: str, emitted_dir: Path,
     else:
         shutil.rmtree(staging, ignore_errors=True)
         return artifact
+
+
+def _stage_csqlite(staging: Path) -> None:
+    """Copy the shipped CSQLite module map (`compiler/swift/
+    CSQLite/`) into the staging dir, so `swiftc -I <staging>`
+    finds it. Read via the package directory (the zipapp build
+    stages the whole compiler package, so the file rides
+    along). Raises AppPackError when the module map is missing.
+    """
+    src = Path(__file__).parent / "swift" / "CSQLite"
+    if not (src / "module.modulemap").is_file():
+        raise AppPackError(
+            f"{COMPILE_COMMAND} failed: the CSQLite module map "
+            f"is missing at {src}; a db program cannot be built "
+            "without it")
+    try:
+        shutil.copytree(src, staging / "CSQLite")
+    except OSError as exc:
+        raise AppPackError(
+            f"{COMPILE_COMMAND} failed: cannot stage the CSQLite "
+            f"module map: {exc}; staging kept at {staging} for "
+            "diagnosis") from exc
 
 
 def _build_plain_binary(*, app_name: str, staging: Path,
@@ -238,7 +270,9 @@ def _build_plain_binary(*, app_name: str, staging: Path,
     argv = [swiftc, "-parse-as-library", *swift_files,
             "-o", str(built)]
     if uses_db:
-        argv.append("-lsqlite3")
+        # `-I <staging>`: the staged CSQLite module map (M9b);
+        # `-lsqlite3`: the system SQLite link.
+        argv.extend(["-I", str(staging), "-lsqlite3"])
     env = _build_env(staging)
     try:
         proc = subprocess.run(argv, capture_output=True, text=True,

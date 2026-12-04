@@ -118,10 +118,9 @@ DART = _which("dart", path=str(_DART_HOME / "dart-sdk" / "bin")) \
 # Command Line Tools) or in the Swift.org toolchain's usr/bin on
 # Linux; otherwise the PATH. Swift 6.2 is installed on this VM
 # at ~/swift (1 Dec 2026). The Swift runtime core landed in M9a
-# (Dec 2026), so Swift programs execute - except mod_db and the
-# http pair, whose runtime (db/http) lands in M9b and which are
-# explicit skips until then (see _swift_emit_only and the skips
-# in run_conformance / _run_http_pair).
+# (Dec 2026) and the db/http runtime in M9b, so Swift programs
+# execute - except mod_db on Windows, where Swift has no system
+# SQLite (see the skip in run_conformance).
 SWIFTC = _which("swiftc")
 
 
@@ -132,13 +131,30 @@ def _swift_emit_only() -> str | None:
     emit-only mode the runner still builds every program - an
     emitter regression fails the run - but it does not compile or
     execute anything. (Since M9a the runtime file exists, so this
-    only fires when swiftc is missing; the db/http programs are
-    skipped separately - see run_conformance / _run_http_pair.)"""
+    only fires when swiftc is missing.)"""
     if not (ROOT / "compiler" / "newr_rt.swift").exists():
         return "no Swift runtime (compiler/newr_rt.swift missing)"
     if SWIFTC is None:
         return "no swiftc found (PATH)"
     return None
+
+
+def _swift_compile_args(files: dict[str, str]) -> list[str]:
+    """Extra swiftc flags for a Swift program: `-I` for the
+    shipped CSQLite module map (the directory holding the
+    `CSQLite/` directory - harmless when the program does not
+    use `db.*`, since the runtime only imports CSQLite when
+    the db section is compiled), plus `-lsqlite3` when the
+    program uses `db.*` (detected the same way app_pack.py
+    does: a `NewrRt.dbOpen(` call in the emitted files). The
+    link flag is Linux/macOS only: Windows Swift has no system
+    SQLite to link (the db section is compiled out there and
+    `mod_db` skips on Windows instead)."""
+    args = ["-I", str(ROOT / "compiler" / "swift")]
+    uses_db = any("NewrRt.dbOpen(" in text for text in files.values())
+    if uses_db and sys.platform != "win32":
+        args.append("-lsqlite3")
+    return args
 
 # JDBC driver jars (M8a): a `db.*` program needs sqlite-jdbc on the
 # runtime classpath (compiling needs only java.sql, which is in the
@@ -760,12 +776,17 @@ def _pair_cmds(target: str, server_dir: Path,
         # Plain program: swiftc compiles the bin directly.
         # `-parse-as-library`: without it a plain `swiftc`
         # treats the files as top-level code and rejects the
-        # emitter's `@main` struct (CI run 46574810825).
+        # emitter's `@main` struct (CI run 46574810825). The
+        # db flags come from the files on disk (the pair halves
+        # never use `db.*`, so this is the plain `-I` only).
         for d, stem in ((server_dir, _PAIR_SERVER),
                         (client_dir, _PAIR_CLIENT)):
+            pair_files = {p.name: p.read_text(encoding="utf-8")
+                          for p in d.glob("*.swift")}
             c = subprocess.run(
                 [SWIFTC, "-parse-as-library",
-                 *[str(p) for p in d.glob("*.swift")], "-o",
+                 *[str(p) for p in d.glob("*.swift")],
+                 *_swift_compile_args(pair_files), "-o",
                  str(d / stem)],
                 capture_output=True, text=True, cwd=d)
             if c.returncode != 0:
@@ -826,14 +847,6 @@ def _run_http_pair(target: str) -> int:
             print(f"ok {_PAIR_SERVER}.newr (pair, emit only - {reason})")
             print(f"ok {_PAIR_CLIENT}.newr (pair, emit only - {reason})")
             return 0
-        # The Swift http runtime (httpGet/httpRoute/...) lands in
-        # M9b; the pair cannot compile until then, so it is an
-        # explicit skip, not a failure.
-        print(f"SKIP {_PAIR_SERVER}.newr (pair): Swift http runtime "
-              "not built yet (M9b)")
-        print(f"SKIP {_PAIR_CLIENT}.newr (pair): Swift http runtime "
-              "not built yet (M9b)")
-        return 0
     rt_src = _RT_SRC[target]
     rt_copy = _RT_COPY[target]
     rt_text = (ROOT / "compiler" / rt_src).read_text(encoding="utf-8")
@@ -963,12 +976,15 @@ def run_conformance(target: str = "py", only: str | None = None) -> int:
                 # unavailable, so the program counts as emit-only.
                 print(f"ok {path.name} (emit only - {reason})")
                 continue
-            if path.stem == "mod_db":
-                # The Swift db runtime (dbOpen/dbExec/...) lands
-                # in M9b; the program cannot compile until then,
-                # so it is an explicit skip, not a failure.
-                print(f"SKIP {path.name}: Swift db runtime not "
-                      "built yet (M9b)")
+            if path.stem == "mod_db" and sys.platform == "win32":
+                # Windows Swift has no system SQLite (no
+                # SQLite3/CSQLite module, nothing to link), so
+                # the db section of the runtime is compiled out
+                # there and the program cannot compile - an
+                # explicit skip, not a failure. Linux and macOS
+                # execute it (M9b).
+                print(f"SKIP {path.name}: no SQLite module on "
+                      "Windows Swift")
                 continue
         with _tempdir() as d:
             for name, text in files.items():
@@ -1125,9 +1141,12 @@ def run_conformance(target: str = "py", only: str | None = None) -> int:
                 # `-parse-as-library`: without it a plain `swiftc`
                 # treats the files as top-level code and rejects
                 # the emitter's `@main` struct (CI run 46574810825).
+                # A `db.*` program also needs the CSQLite include
+                # path and the sqlite3 link (M9b).
                 swift_files = [str(p) for p in Path(d).glob("*.swift")]
                 c = subprocess.run(
                     [SWIFTC, "-parse-as-library", *swift_files,
+                     *_swift_compile_args(files),
                      "-o", str(Path(d) / path.stem)],
                     capture_output=True, text=True, cwd=d)
                 if c.returncode != 0:

@@ -14,7 +14,11 @@
 # lands around 1 to 3 MB compressed. The seven
 # `compiler/newr_rt.*` runtime files ARE included (they live inside
 # the package and the emitters read them via importlib.resources,
-# which works from inside a zip); `__pycache__` is excluded.
+# which works from inside a zip); `__pycache__` is excluded. The
+# `compiler/swift/CSQLite/` module map rides along too (both the
+# rsync path, which copies the whole tree, and the cp fallback
+# below, which copies it explicitly): a db program built from the
+# zipapp needs it next to the emitted files (M9b).
 #
 # Env overrides (CI and local builds):
 #   NEWR_PYZ_DISTPATH  output dir, default dist
@@ -41,6 +45,7 @@ if command -v rsync >/dev/null 2>&1; then
 else
   mkdir -p "$WORKPATH/compiler"
   cp compiler/*.py compiler/newr_rt.* "$WORKPATH/compiler/"
+  cp -r compiler/swift "$WORKPATH/compiler/"
 fi
 cp __main__.py "$WORKPATH/__main__.py"
 

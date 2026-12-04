@@ -26,13 +26,24 @@
 // Emitted code calls helpers as `NewrRt.add(a, b)`; error classes
 // are `NewrRt.NewrError` and friends.
 //
-// What is NOT here yet (the next chunk, M9b): `db.*` over SQLite
-// and `http.*` (serve + fetch). A program that uses either still
-// emits code that calls `NewrRt.dbOpen` / `NewrRt.httpGet` and
-// friends, which do not exist yet - `swiftc` fails on the missing
-// member, and the conformance runner skips `mod_db` and the http
-// pair for Swift until they land. The bot emitter is not built
-// either (bot programs fail cleanly with E4001).
+// What is NOT here yet: the bot emitter (bot programs fail
+// cleanly with E4001).
+//
+// `db.*` (M9b) is SQLite over the C API: on Apple platforms
+// `import SQLite3` (the system SDK); on Linux `import CSQLite`
+// (the module map in `compiler/swift/CSQLite/`, which needs
+// `-I compiler/swift` and `-lsqlite3` at compile time - the
+// conformance runner, `newr build --app --target swift` and
+// the CI examples step all pass both when the program uses
+// `db.*`). On Windows Swift there is no system SQLite, so the
+// db section is compiled out there (`#if canImport`) and
+// `mod_db` skips on Windows.
+//
+// `http.*` (M9b) is raw sockets, stdlib C calls only: Glibc on
+// Linux, Darwin on macOS, WinSDK on Windows. No URLSession, no
+// TLS: an `https://` fetch throws a clean error (the allowlist
+// is loopback-only by default, and the conformance corpus only
+// ever fetches `http://127.0.0.1`).
 //
 // Swift notes (all verified against the Swift language, not by
 // analogy with another target):
@@ -64,6 +75,19 @@ import Glibc
 #endif
 #if canImport(Darwin)
 import Darwin
+#endif
+#if canImport(WinSDK)
+import WinSDK
+#endif
+
+// SQLite (M9b, `db.*`): the system module on Apple platforms,
+// the shipped CSQLite module map on Linux, neither on Windows
+// Swift (no system SQLite there - the db section below is
+// compiled out and `mod_db` skips on Windows).
+#if canImport(SQLite3)
+import SQLite3
+#elseif canImport(CSQLite)
+import CSQLite
 #endif
 
 /// The newr Swift runtime: every helper the Swift emitter calls.
@@ -1940,6 +1964,351 @@ enum NewrRt {
         FileManager.default.fileExists(atPath: path)
     }
 
+    // ------------------------------------------------------------ db (SPEC §12.5, M9b)
+    //
+    // The SQLite helpers over the C API, the Swift twin of the
+    // Kotlin ones in NewrRt.kt (M8a). Handles are Int64s,
+    // fd-style: ids from 1, a registry maps each id to its
+    // sqlite3 handle. `?` binding is mandatory: values are never
+    // interpolated into the SQL text. The connection stays in
+    // autocommit, so `db.begin` runs an explicit BEGIN IMMEDIATE
+    // and a bare `db.exec` commits at once, mirroring the Python
+    // target.
+    //
+    // Compiled only when a SQLite module is importable
+    // (`SQLite3` on Apple platforms, `CSQLite` on Linux): on
+    // Windows Swift neither exists, so this whole section is
+    // compiled out and a program that uses `db.*` fails at
+    // compile time on the missing member there (the conformance
+    // runner skips `mod_db` on Windows).
+#if canImport(SQLite3) || canImport(CSQLite)
+    private static var _dbConnections: [Int64: OpaquePointer] = [:]
+    private static var _dbNextId: Int64 = 1
+
+    /// `SQLITE_TRANSIENT` as a value: the macro is a
+    /// function-pointer cast, which Swift does not import, so
+    /// the bit pattern is spelled out (the standard workaround).
+    private static let _sqliteTransient =
+        unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+
+    /// The sqlite3 error text for a handle, or a fallback when
+    /// there is none.
+    private static func _dbError(_ db: OpaquePointer?) -> String {
+        if let p = sqlite3_errmsg(db) {
+            return String(cString: p)
+        }
+        return "unknown SQLite error"
+    }
+
+    /// newr `db.open(path)`: open (create if needed) and return
+    /// a handle.
+    static func dbOpen(_ path: String) throws -> Int64 {
+        var db: OpaquePointer?
+        let rc = sqlite3_open(path, &db)
+        guard rc == SQLITE_OK, let handle = db else {
+            let message = _dbError(db)
+            if let h = db { sqlite3_close(h) }
+            throw NewrError("db: " + message)
+        }
+        for pragma in ["PRAGMA foreign_keys = ON",
+                       "PRAGMA busy_timeout = 5000"] {
+            if sqlite3_exec(handle, pragma, nil, nil, nil) != SQLITE_OK {
+                let message = _dbError(handle)
+                sqlite3_close(handle)
+                throw NewrError("db: " + message)
+            }
+        }
+        let id = _dbNextId
+        _dbNextId += 1
+        _dbConnections[id] = handle
+        return id
+    }
+
+    private static func _dbConn(_ handle: Int64) throws -> OpaquePointer {
+        guard let db = _dbConnections[handle] else {
+            throw NewrError("db: unknown or closed handle \(handle)")
+        }
+        return db
+    }
+
+    private static func _dbBind(_ stmt: OpaquePointer?,
+                                _ index: Int32, _ value: Any?) throws {
+        // Bind by newr value type: Int64/Int as INTEGER, Double
+        // as REAL, String as TEXT, Bool as 0/1 (SQLite has no
+        // boolean column type). Integer literals arrive as Int
+        // in the emitted `[Any?]` array, Int64 variables as
+        // Int64; both bind the same way. A value of any other
+        // type is a caller bug (the checker only allows
+        // int/float/str/bool binds, and never a nullable one,
+        // so null is unreachable here).
+        switch value {
+        case nil:
+            throw NewrError("db: cannot bind a null value")
+        case let v as Int64:
+            guard sqlite3_bind_int64(stmt, index, v) == SQLITE_OK else {
+                throw NewrError("db: cannot bind an int value")
+            }
+        case let v as Int:
+            guard sqlite3_bind_int64(stmt, index, Int64(v)) == SQLITE_OK
+            else {
+                throw NewrError("db: cannot bind an int value")
+            }
+        case let v as Double:
+            guard sqlite3_bind_double(stmt, index, v) == SQLITE_OK else {
+                throw NewrError("db: cannot bind a float value")
+            }
+        case let v as String:
+            let rc = v.withCString { p in
+                sqlite3_bind_text(stmt, index, p, -1, _sqliteTransient)
+            }
+            guard rc == SQLITE_OK else {
+                throw NewrError("db: cannot bind a str value")
+            }
+        case let v as Bool:
+            guard sqlite3_bind_int(stmt, index, v ? 1 : 0) == SQLITE_OK
+            else {
+                throw NewrError("db: cannot bind a bool value")
+            }
+        default:
+            throw NewrError("db: cannot bind a "
+                            + _jsonKindName(value) + " value")
+        }
+    }
+
+    private static func _dbValue(_ value: Any?,
+                                _ typeStr: String) throws -> Any? {
+        // Convert one raw SQLite value to the newr value for a
+        // `db.query` field type (`int`, `float`, `str`, `bool`,
+        // each optionally `?`). Mirrors the Kotlin `_dbValue`
+        // (newr_rt.kt): NULL lands only in a nullable field, and
+        // a value that cannot convert throws instead of silently
+        // producing a wrong value.
+        let nullable = typeStr.hasSuffix("?")
+        let base = nullable
+            ? String(typeStr.dropLast()) : typeStr
+        if value == nil {
+            if nullable { return nil }
+            throw NewrError("db: NULL in non-nullable " + base + " field")
+        }
+        switch base {
+        case "int":
+            if value is Bool {
+                throw NewrError("db: cannot convert bool to int")
+            }
+            if let v = value as? Int64 { return checkInt(v) }
+            if let v = value as? Int { return checkInt(Int64(v)) }
+            if let v = value as? Double {
+                // 2**63 is representable as a Double but not as
+                // an Int64 (Int64(Double) traps there, while the
+                // Kotlin twin's toLong saturates), so the upper
+                // bound is exclusive.
+                if v != v.rounded(.towardZero)
+                    || v < Double(Int64.min)
+                    || v >= 9223372036854775808.0 {
+                    throw NewrError("db: cannot convert "
+                                    + toStr(value) + " to int")
+                }
+                return checkInt(Int64(v))
+            }
+            if let v = value as? String,
+               let n = Int64(v.trimmingCharacters(
+                   in: .whitespaces)) {
+                return checkInt(n)
+            }
+            throw NewrError("db: cannot convert "
+                            + toStr(value) + " to int")
+        case "float":
+            if value is Bool {
+                throw NewrError("db: cannot convert bool to float")
+            }
+            if let v = value as? Double { return v }
+            if let v = value as? Int64 { return Double(v) }
+            if let v = value as? Int { return Double(v) }
+            if let v = value as? String,
+               let d = Double(v.trimmingCharacters(
+                   in: .whitespaces)) {
+                return d
+            }
+            throw NewrError("db: cannot convert "
+                            + toStr(value) + " to float")
+        case "str":
+            if let v = value as? Bool {
+                return v ? "true" : "false"
+            }
+            if let v = value as? String { return v }
+            return toStr(value)
+        case "bool":
+            if let v = value as? Bool { return v }
+            if let v = value as? Int64 {
+                if v == 0 { return false }
+                if v == 1 { return true }
+                throw NewrError("db: cannot convert "
+                                + toStr(value) + " to bool")
+            }
+            if let v = value as? Int {
+                if v == 0 { return false }
+                if v == 1 { return true }
+                throw NewrError("db: cannot convert "
+                                + toStr(value) + " to bool")
+            }
+            if let v = value as? String {
+                if v == "0" { return false }
+                if v == "1" { return true }
+                throw NewrError("db: cannot convert "
+                                + toStr(value) + " to bool")
+            }
+            throw NewrError("db: cannot convert "
+                            + toStr(value) + " to bool")
+        default:
+            throw NewrError("db: unknown field type " + typeStr)
+        }
+    }
+
+    /// Prepare one statement, or throw with the sqlite3 error.
+    private static func _dbPrepare(_ db: OpaquePointer?,
+                                   _ sql: String) throws -> OpaquePointer? {
+        var stmt: OpaquePointer?
+        let rc = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
+        guard rc == SQLITE_OK else {
+            throw NewrError("db: " + _dbError(db))
+        }
+        return stmt
+    }
+
+    /// newr `db.exec(handle, sql, args...)`: run one statement,
+    /// return the rows affected (0 for DDL). The result is often
+    /// ignored (a CREATE TABLE, an UPDATE inside a transaction),
+    /// so it is discardable - the emitter writes a bare call.
+    @discardableResult
+    static func dbExec(_ handle: Int64, _ sql: String,
+                       _ args: [Any?]) throws -> Int64 {
+        let db = try _dbConn(handle)
+        let stmt = try _dbPrepare(db, sql)
+        defer { sqlite3_finalize(stmt) }
+        for (i, value) in args.enumerated() {
+            try _dbBind(stmt, Int32(i + 1), value)
+        }
+        let rc = sqlite3_step(stmt)
+        if rc == SQLITE_ROW {
+            // A SELECT via exec: it returns rows, so it is a
+            // query, not an exec (the JDBC twin throws here too).
+            throw NewrError(
+                "db: exec returned rows (use db.query for SELECT)")
+        }
+        guard rc == SQLITE_DONE else {
+            throw NewrError("db: " + _dbError(db))
+        }
+        return Int64(sqlite3_changes(db))
+    }
+
+    /// newr `db.query(handle, sql, args...)`: run a SELECT and
+    /// return one list per row, converted values in field order.
+    /// A missing column throws; extra columns are ignored.
+    static func dbQuery(_ handle: Int64, _ sql: String,
+                        _ args: [Any?], _ fieldNames: [String],
+                        _ fieldTypes: [String]) throws -> [[Any?]] {
+        let db = try _dbConn(handle)
+        let stmt = try _dbPrepare(db, sql)
+        defer { sqlite3_finalize(stmt) }
+        for (i, value) in args.enumerated() {
+            try _dbBind(stmt, Int32(i + 1), value)
+        }
+        var colIndex: [String: Int32] = [:]
+        for i in 0..<sqlite3_column_count(stmt) {
+            guard let name = sqlite3_column_name(stmt, i) else {
+                continue
+            }
+            let key = String(cString: name)
+            if colIndex[key] == nil { colIndex[key] = i }
+        }
+        for name in fieldNames {
+            guard colIndex[name] != nil else {
+                throw NewrError("db: column '" + name
+                                + "' missing from query result")
+            }
+        }
+        var rows: [[Any?]] = []
+        while true {
+            let rc = sqlite3_step(stmt)
+            if rc == SQLITE_DONE { break }
+            guard rc == SQLITE_ROW else {
+                throw NewrError("db: " + _dbError(db))
+            }
+            var row: [Any?] = []
+            for (i, name) in fieldNames.enumerated() {
+                let ci = colIndex[name]!
+                let raw: Any?
+                switch sqlite3_column_type(stmt, ci) {
+                case SQLITE_INTEGER:
+                    raw = sqlite3_column_int64(stmt, ci)
+                case SQLITE_FLOAT:
+                    raw = sqlite3_column_double(stmt, ci)
+                case SQLITE_TEXT:
+                    guard let p = sqlite3_column_text(stmt, ci) else {
+                        raw = nil
+                        break
+                    }
+                    let n = Int(sqlite3_column_bytes(stmt, ci))
+                    raw = String(decoding: UnsafeBufferPointer(
+                        start: p, count: n), as: UTF8.self)
+                case SQLITE_NULL:
+                    raw = nil
+                default:
+                    throw NewrError("db: cannot convert blob to "
+                                    + fieldTypes[i])
+                }
+                row.append(try _dbValue(raw, fieldTypes[i]))
+            }
+            rows.append(row)
+        }
+        return rows
+    }
+
+    /// newr `db.begin(handle)`: BEGIN IMMEDIATE.
+    static func dbBegin(_ handle: Int64) throws {
+        let db = try _dbConn(handle)
+        guard sqlite3_exec(db, "BEGIN IMMEDIATE",
+                           nil, nil, nil) == SQLITE_OK else {
+            throw NewrError("db: " + _dbError(db))
+        }
+    }
+
+    /// newr `db.commit(handle)`: COMMIT.
+    static func dbCommit(_ handle: Int64) throws {
+        let db = try _dbConn(handle)
+        guard sqlite3_exec(db, "COMMIT",
+                           nil, nil, nil) == SQLITE_OK else {
+            throw NewrError("db: " + _dbError(db))
+        }
+    }
+
+    /// newr `db.rollback(handle)`: ROLLBACK.
+    static func dbRollback(_ handle: Int64) throws {
+        let db = try _dbConn(handle)
+        guard sqlite3_exec(db, "ROLLBACK",
+                           nil, nil, nil) == SQLITE_OK else {
+            throw NewrError("db: " + _dbError(db))
+        }
+    }
+
+    /// newr `db.last_id(handle)`: the last INSERT rowid.
+    static func dbLastId(_ handle: Int64) throws -> Int64 {
+        let db = try _dbConn(handle)
+        return sqlite3_last_insert_rowid(db)
+    }
+
+    /// newr `db.close(handle)`: close and drop the handle. A
+    /// second close (or any use after close) raises NewrError.
+    static func dbClose(_ handle: Int64) throws {
+        guard let db = _dbConnections.removeValue(forKey: handle) else {
+            throw NewrError("db: unknown or closed handle \(handle)")
+        }
+        guard sqlite3_close(db) == SQLITE_OK else {
+            throw NewrError("db: " + _dbError(db))
+        }
+    }
+#endif
+
     // ------------------------------------------------------------ json (SPEC §12.7)
     //
     // A hand-rolled parser (mirrors the Kotlin twin's _jsonParse
@@ -2665,6 +3034,849 @@ enum NewrRt {
             throw NewrError("json: expected object")
         }
         return try build(base)
+    }
+
+    // ------------------------------------------------------------ http (SPEC §12.6, M9b)
+    //
+    // Sync HTTP server plus fetch client over raw sockets, the
+    // Swift twin of the Kotlin ones in NewrRt.kt (M8b). Routes
+    // live in a registry, exact-match only; a request with no
+    // route, or a method mismatch, gets 404 with an empty body
+    // (not 405). The server reads the whole request body before
+    // calling the handler; bodies are text (UTF-8). Fetch is
+    // allowlisted to localhost / 127.0.0.1 (the manifest
+    // allowlist is a static checker concern, as on the other
+    // targets).
+    //
+    // Sockets are stdlib C calls only: Glibc on Linux, Darwin
+    // on macOS, WinSDK on Windows. No URLSession, no TLS: an
+    // `https://` fetch throws a clean error (the allowlist is
+    // loopback-only by default, and the conformance corpus only
+    // ever fetches `http://127.0.0.1`).
+    private static let _httpMethods: Set<String> = [
+        "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS",
+    ]
+
+    private static let _httpAllowlist: Set<String> = [
+        "localhost", "127.0.0.1",
+    ]
+
+    private struct _HttpRouteEntry {
+        let method: String
+        let path: String
+        let handler: (Any?) throws -> Any?
+        let reqShape: Any?
+    }
+
+    private static var _httpRoutes: [_HttpRouteEntry] = []
+
+    /// newr `http.route(method, path, handler)`: register one
+    /// exact-match route. A computed method that is not one of
+    /// the uppercase methods, or a computed path without a
+    /// leading slash, throws here (literal ones are E2012 from
+    /// the checker). The handler is a lambda taking the request
+    /// struct; the generic parameters let a let-bound or inline
+    /// lambda pass without a cast at the call site.
+    static func httpRoute<Req, Resp>(_ method: String, _ path: String,
+                                     _ handler: @escaping (Req) throws -> Resp,
+                                     _ reqShape: Any?) throws {
+        guard _httpMethods.contains(method) else {
+            throw NewrError("http: invalid method " + _jsonString(method))
+        }
+        guard path.hasPrefix("/") else {
+            throw NewrError(
+                "http: route path must start with '/', got "
+                + _jsonString(path))
+        }
+        let erased: (Any?) throws -> Any? = { req in
+            try handler(req as! Req) as Any?
+        }
+        _httpRoutes.append(_HttpRouteEntry(
+            method: method, path: path, handler: erased,
+            reqShape: reqShape))
+    }
+
+    /// "+" decodes as a space, %XX decodes as the byte (UTF-8);
+    /// a bad % sequence stays literal, like the Python target.
+    /// Operates on UTF-8 bytes: the input is a query string, so
+    /// non-ASCII bytes pass through unchanged. Internal (not
+    /// private): the RtChecks battery tests it directly.
+    static func _queryDecode(_ s: String) -> String {
+        let bytes = [UInt8](s.utf8)
+        var out: [UInt8] = []
+        out.reserveCapacity(bytes.count)
+        var i = 0
+        while i < bytes.count {
+            let c = bytes[i]
+            if c == 43 {  // "+"
+                out.append(32)
+                i += 1
+            } else if c == 37, i + 2 < bytes.count,  // "%"
+                      let hi = _hexVal(bytes[i + 1]),
+                      let lo = _hexVal(bytes[i + 2]) {
+                out.append(UInt8(hi * 16 + lo))
+                i += 3
+            } else {
+                out.append(c)
+                i += 1
+            }
+        }
+        return String(decoding: out, as: UTF8.self)
+    }
+
+    static func _hexVal(_ b: UInt8) -> Int? {
+        switch b {
+        case 48...57: return Int(b - 48)  // "0"-"9"
+        case 65...70: return Int(b - 65) + 10  // "A"-"F"
+        case 97...102: return Int(b - 97) + 10  // "a"-"f"
+        default: return nil
+        }
+    }
+
+    /// Split a raw query string into a dict (last value wins
+    /// for a repeated key). Internal: tested directly by
+    /// RtChecks, and used by the server dispatch.
+    static func _parseQuery(_ raw: String) -> Dict<String> {
+        let out = Dict<String>()
+        guard !raw.isEmpty else { return out }
+        for pair in raw.split(separator: "&", omittingEmptySubsequences: false) {
+            if let eq = pair.firstIndex(of: "=") {
+                out.set(_queryDecode(String(pair[pair.startIndex..<eq])),
+                        _queryDecode(String(pair[pair.index(after: eq)...])))
+            } else {
+                out.set(_queryDecode(String(pair)), "")
+            }
+        }
+        return out
+    }
+
+    // -- sockets --------------------------------------------------
+    // One thin platform layer: the fd type, the invalid value,
+    // startup (Windows only), close, timeouts, and send/recv.
+    // Everything else in this section uses these helpers, so the
+    // POSIX / WinSDK differences live in one place.
+#if os(Windows)
+    private typealias _SockFD = UIntPtr
+    private static let _sockInvalid: _SockFD = INVALID_SOCKET
+
+    /// WSAStartup once, lazily: the process uses sockets for
+    /// its whole life, so no WSACleanup is ever needed.
+    private static let _winsockReady: Bool = {
+        var data = WSADATA()
+        return WSAStartup(0x0202, &data) == 0
+    }()
+#else
+    private typealias _SockFD = CInt
+    private static let _sockInvalid: _SockFD = -1
+#endif
+
+    private static func _sockStartup() {
+#if os(Windows)
+        _ = _winsockReady
+#endif
+    }
+
+    private static func _sockErrorText() -> String {
+#if os(Windows)
+        return "error \(WSAGetLastError())"
+#else
+        if let p = strerror(errno) {
+            return String(cString: p)
+        }
+        return "error \(errno)"
+#endif
+    }
+
+    private static func _sockCreate() throws -> _SockFD {
+        _sockStartup()
+#if canImport(Glibc)
+        let fd = socket(AF_INET, Int32(SOCK_STREAM.rawValue), 0)
+#elseif canImport(Darwin)
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+#else
+        let fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+#endif
+        guard fd != _sockInvalid else {
+            throw NewrError("http: cannot create a socket: "
+                            + _sockErrorText())
+        }
+#if !os(Windows)
+        var one: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one,
+                   socklen_t(MemoryLayout<Int32>.size))
+#endif
+#if canImport(Darwin)
+        // macOS has no MSG_NOSIGNAL: silence SIGPIPE per socket.
+        var nosig: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig,
+                   socklen_t(MemoryLayout<Int32>.size))
+#endif
+        return fd
+    }
+
+    /// SO_RCVTIMEO / SO_SNDTIMEO: the whole-request timeout for
+    /// a fetch socket, 60s for a server-side connection.
+    private static func _sockSetTimeouts(_ fd: _SockFD,
+                                         _ seconds: Int64) {
+#if os(Windows)
+        var ms = UInt32(max(seconds, 0) * 1000)
+        withUnsafePointer(to: &ms) { p in
+            p.withMemoryRebound(to: CChar.self, capacity: 1) { c in
+                setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, c, 4)
+                setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, c, 4)
+            }
+        }
+#else
+        var tv = timeval()
+        tv.tv_sec = Int(seconds)
+        tv.tv_usec = 0
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv,
+                   socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv,
+                   socklen_t(MemoryLayout<timeval>.size))
+#endif
+    }
+
+    private static func _sockClose(_ fd: _SockFD) {
+#if os(Windows)
+        closesocket(fd)
+#else
+        close(fd)
+#endif
+    }
+
+    /// Send every byte, or throw. Linux uses MSG_NOSIGNAL so a
+    /// client that went away fails the send instead of killing
+    /// the process with SIGPIPE (macOS sets SO_NOSIGPIPE at
+    /// creation; Windows has no SIGPIPE).
+    private static func _sockSendAll(_ fd: _SockFD,
+                                     _ bytes: [UInt8]) throws {
+        var sent = 0
+        while sent < bytes.count {
+            let n: Int = bytes.withUnsafeBytes { raw in
+                let base = raw.baseAddress!.advanced(by: sent)
+#if os(Windows)
+                return Int(send(fd, base.assumingMemoryBound(
+                    to: CChar.self), Int32(bytes.count - sent), 0))
+#elseif canImport(Darwin)
+                return send(fd, base, bytes.count - sent, 0)
+#else
+                return send(fd, base, bytes.count - sent,
+                            Int32(MSG_NOSIGNAL))
+#endif
+            }
+            if n <= 0 {
+                throw NewrError("http: failed to send: "
+                                + _sockErrorText())
+            }
+            sent += n
+        }
+    }
+
+    /// One recv into a scratch buffer: bytes read, 0 on an
+    /// orderly close, -1 on error. The count is captured before
+    /// the closure: `buf` is borrowed exclusively inside it, so
+    /// `buf.count` there is a conflicting access.
+    private static func _sockRecvInto(_ fd: _SockFD,
+                                      _ buf: inout [UInt8]) -> Int {
+        let count = buf.count
+        return buf.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return 0 }
+#if os(Windows)
+            return Int(recv(fd, base.assumingMemoryBound(
+                to: CChar.self), Int32(count), 0))
+#else
+            return recv(fd, base, count, 0)
+#endif
+        }
+    }
+
+    /// A buffered socket reader: lines, exact counts, chunked
+    /// bodies, read-until-close. The server and the fetch client
+    /// both read through it.
+    private final class _SockReader {
+        let fd: _SockFD
+        var pending: [UInt8] = []
+
+        init(fd: _SockFD) { self.fd = fd }
+
+        /// Fill the buffer: true when bytes arrived. (The
+        /// recv helper lives on NewrRt: a nested type does not
+        /// see the enclosing type's members unqualified.)
+        func fill() -> Bool {
+            var buf = [UInt8](repeating: 0, count: 4096)
+            let n = NewrRt._sockRecvInto(fd, &buf)
+            guard n > 0 else { return false }
+            pending.append(contentsOf: buf[0..<n])
+            return true
+        }
+
+        /// One "\n"-terminated line (including the newline), or
+        /// nil on EOF/error before any byte of the line. A
+        /// partial line at EOF is returned once, and removed.
+        func readLine() -> [UInt8]? {
+            while true {
+                if let nl = pending.firstIndex(of: 10) {
+                    let line = Array(pending[0...nl])
+                    pending.removeFirst(nl + 1)
+                    return line
+                }
+                if !fill() {
+                    let rest = pending
+                    pending.removeAll()
+                    return rest.isEmpty ? nil : rest
+                }
+            }
+        }
+
+        /// Exactly `n` bytes, or nil on EOF/error first.
+        func readExact(_ n: Int) -> [UInt8]? {
+            while pending.count < n {
+                if !fill() { return nil }
+            }
+            let out = Array(pending[0..<n])
+            pending.removeFirst(n)
+            return out
+        }
+
+        /// Everything until the peer closes, or nil when nothing
+        /// arrived at all.
+        func readAll() -> [UInt8]? {
+            var out: [UInt8] = []
+            out.append(contentsOf: pending)
+            pending.removeAll()
+            var buf = [UInt8](repeating: 0, count: 4096)
+            while true {
+                let n = NewrRt._sockRecvInto(fd, &buf)
+                if n <= 0 { break }
+                out.append(contentsOf: buf[0..<n])
+            }
+            return out.isEmpty ? nil : out
+        }
+
+        /// A chunked body (RFC 9112 section 7.1): hex size
+        /// lines, chunk data, a zero-size chunk, then trailers
+        /// up to the empty line. Nil on EOF/error or a malformed
+        /// chunk.
+        func readChunked() -> [UInt8]? {
+            var out: [UInt8] = []
+            while true {
+                guard let sizeLine = readLine() else { return nil }
+                let text = String(decoding: sizeLine, as: UTF8.self)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .split(separator: ";").first.map(String.init) ?? ""
+                guard let size = Int(text, radix: 16) else {
+                    return nil
+                }
+                if size == 0 {
+                    // Trailers up to the empty line.
+                    while let trailer = readLine() {
+                        if trailer.count <= 2 { break }
+                    }
+                    return out
+                }
+                guard let chunk = readExact(size) else { return nil }
+                out.append(contentsOf: chunk)
+                guard readLine() != nil else { return nil }
+            }
+        }
+    }
+
+    /// A sockaddr_in for a dotted-quad host ("localhost" maps to
+    /// 127.0.0.1, "0.0.0.0" to INADDR_ANY); anything else that is
+    /// not a dotted quad throws.
+    private static func _sockAddr(_ host: String,
+                                  _ port: Int) throws -> sockaddr_in {
+        var addr = sockaddr_in()
+#if os(Windows)
+        addr.sin_family = ADDRESS_FAMILY(AF_INET)
+#else
+        addr.sin_family = sa_family_t(AF_INET)
+#endif
+        addr.sin_port = htons(UInt16(port))
+        let ip: UInt32
+        if host == "localhost" || host == "127.0.0.1" {
+            ip = inet_addr("127.0.0.1")
+        } else if host == "0.0.0.0" {
+            ip = 0
+        } else {
+            ip = inet_addr(host)
+            if ip == INADDR_NONE {
+                throw NewrError("http: cannot resolve host "
+                                + _jsonString(host))
+            }
+        }
+#if os(Windows)
+        addr.sin_addr.S_addr = ip
+#else
+        addr.sin_addr.s_addr = ip
+#endif
+        return addr
+    }
+
+    private static func _sockBind(_ fd: _SockFD,
+                                  _ addr: inout sockaddr_in) throws {
+        let rc = withUnsafePointer(to: &addr) { p in
+            p.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+#if os(Windows)
+                bind(fd, sa, Int32(MemoryLayout<sockaddr_in>.size))
+#else
+                bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+#endif
+            }
+        }
+        guard rc == 0 else {
+            throw NewrError("http: cannot bind: " + _sockErrorText())
+        }
+    }
+
+    private static func _sockConnect(_ fd: _SockFD,
+                                     _ addr: inout sockaddr_in) throws {
+        let rc = withUnsafePointer(to: &addr) { p in
+            p.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+#if os(Windows)
+                connect(fd, sa, Int32(MemoryLayout<sockaddr_in>.size))
+#else
+                connect(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+#endif
+            }
+        }
+        guard rc == 0 else {
+            throw NewrError("http: cannot connect: " + _sockErrorText())
+        }
+    }
+
+    /// The port a bound socket actually listens on (the real
+    /// port when 0 was requested).
+    private static func _sockLocalPort(_ fd: _SockFD) -> Int {
+        var addr = sockaddr_in()
+#if os(Windows)
+        var len = Int32(MemoryLayout<sockaddr_in>.size)
+#else
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+#endif
+        let rc = withUnsafeMutablePointer(to: &addr) { p in
+            p.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                getsockname(fd, sa, &len)
+            }
+        }
+        guard rc == 0 else { return 0 }
+        return Int(ntohs(addr.sin_port))
+    }
+
+    /// The reason phrase for a status code (the client ignores
+    /// it, but the wire format needs one).
+    private static func _httpReason(_ status: Int) -> String {
+        switch status {
+        case 200: return "OK"
+        case 201: return "Created"
+        case 204: return "No Content"
+        case 301: return "Moved Permanently"
+        case 302: return "Found"
+        case 400: return "Bad Request"
+        case 401: return "Unauthorized"
+        case 403: return "Forbidden"
+        case 404: return "Not Found"
+        case 405: return "Method Not Allowed"
+        case 500: return "Internal Server Error"
+        default: return ""
+        }
+    }
+
+    /// Send one response: status line, the handler's headers
+    /// (a program-supplied Content-Length is ignored - the
+    /// server always sets its own), Content-Length, then the
+    /// body. A HEAD request gets headers only, with the body's
+    /// length.
+    private static func _httpSendResponse(_ fd: _SockFD,
+                                          _ method: String,
+                                          _ status: Int,
+                                          _ headers: [(String, String)],
+                                          _ body: [UInt8]) throws {
+        var text = "HTTP/1.1 \(status) \(_httpReason(status))\r\n"
+        for (k, v) in headers {
+            if k.lowercased() == "content-length" { continue }
+            text += "\(k): \(v)\r\n"
+        }
+        text += "Content-Length: \(body.count)\r\n"
+        text += "Connection: close\r\n\r\n"
+        var bytes = [UInt8](text.utf8)
+        if method != "HEAD" {
+            bytes.append(contentsOf: body)
+        }
+        try _sockSendAll(fd, bytes)
+    }
+
+    /// One accepted connection: read the request, dispatch it,
+    /// send the response. A malformed request or a handler
+    /// failure gets a 500 with an empty body (a malformed
+    /// request line closes the connection with no response).
+    private static func _httpHandleConnection(_ fd: _SockFD) {
+        let reader = _SockReader(fd: fd)
+        guard let first = reader.readLine() else { return }
+        let requestLine = String(decoding: first, as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = requestLine.split(separator: " ",
+                                      omittingEmptySubsequences: true)
+        guard parts.count >= 2 else { return }
+        let method = String(parts[0])
+        let target = String(parts[1])
+        var headers: [(String, String)] = []
+        while let line = reader.readLine() {
+            let text = String(decoding: line, as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if text.isEmpty { break }
+            guard let colon = text.firstIndex(of: ":") else { continue }
+            let name = String(text[text.startIndex..<colon])
+                .trimmingCharacters(in: .whitespaces)
+            let value = String(text[text.index(after: colon)...])
+                .trimmingCharacters(in: .whitespaces)
+            if !headers.contains(where: { $0.0 == name }) {
+                headers.append((name, value))
+            }
+        }
+        var body: [UInt8] = []
+        // Lowercased lookup, first value wins (a loop, not
+        // Dictionary(uniqueKeysWithValues:): a client may send
+        // the same header under two casings, and that traps).
+        var lower: [String: String] = [:]
+        for (k, v) in headers {
+            if lower[k.lowercased()] == nil {
+                lower[k.lowercased()] = v
+            }
+        }
+        if lower["transfer-encoding"]?.lowercased().contains("chunked")
+            == true {
+            guard let chunked = reader.readChunked() else { return }
+            body = chunked
+        } else if let lenText = lower["content-length"],
+                  let len = Int(lenText), len > 0 {
+            guard let exact = reader.readExact(len) else { return }
+            body = exact
+        }
+        let (status, respHeaders, respBody) =
+            _httpDispatch(method: method, target: target,
+                          headers: headers, body: body)
+        try? _httpSendResponse(fd, method, status,
+                               respHeaders, respBody)
+    }
+
+    /// Route one request: the (status, headers, body) to send.
+    /// A request with no route, or a method mismatch, gets 404
+    /// with an empty body. A body that is not valid UTF-8, a
+    /// handler throw, or a bad response gets 500 empty.
+    private static func _httpDispatch(method: String, target: String,
+                                      headers: [(String, String)],
+                                      body: [UInt8])
+        -> (Int, [(String, String)], [UInt8]) {
+        let path: String
+        let queryText: String
+        if let q = target.firstIndex(of: "?") {
+            path = String(target[target.startIndex..<q])
+            queryText = String(target[target.index(after: q)...])
+        } else {
+            path = target
+            queryText = ""
+        }
+        var found: _HttpRouteEntry?
+        for route in _httpRoutes {
+            if route.method == method && route.path == path {
+                found = route
+                break
+            }
+        }
+        guard let route = found else {
+            return (404, [], [])
+        }
+        guard let bodyText = String(bytes: body, encoding: .utf8) else {
+            return (500, [], [])
+        }
+        let headerDict = Dict<String>()
+        for (k, v) in headers { headerDict.set(k, v) }
+        let query = _parseQuery(queryText)
+        let values = _DictBase()
+        values._set("method", method)
+        values._set("path", path)
+        values._set("headers", headerDict)
+        values._set("body", bodyText)
+        values._set("query", query)
+        do {
+            let req = try _jsonDecodeValue(values, route.reqShape)
+            let resp = try route.handler(req)
+            let statusRaw = try _structField(resp, "status")
+            guard let status = statusRaw as? Int64,
+                  status >= 100, status <= 599 else {
+                throw NewrError(
+                    "http: response status must be 100 to 599, got "
+                    + toStr(statusRaw))
+            }
+            guard let respHeadersRaw =
+                    try _structField(resp, "headers"),
+                  let respHeaders = respHeadersRaw as? _DictBase else {
+                throw NewrError("http: response headers must be a dict")
+            }
+            guard let respBodyRaw = try _structField(resp, "body"),
+                  let respBody = respBodyRaw as? String else {
+                throw NewrError("http: response body must be a str")
+            }
+            var outHeaders: [(String, String)] = []
+            for (k, v) in respHeaders._pairs {
+                guard let s = v as? String else {
+                    throw NewrError(
+                        "http: response headers must be dict[str, str]")
+                }
+                outHeaders.append((k, s))
+            }
+            return (Int(status), outHeaders, [UInt8](respBody.utf8))
+        } catch {
+            return (500, [], [])
+        }
+    }
+
+    /// newr `http.serve(port)` / `http.serve(port, host)`: serve
+    /// the registered routes forever, until the process is
+    /// killed. Prints `listening on <host>:<port>` (the real port
+    /// when 0) as its first line, then blocks.
+    static func httpServe(_ port: Int64,
+                          _ host: String = "127.0.0.1") throws {
+        guard port >= 0 && port <= 65535 else {
+            throw NewrError(
+                "http: port must be 0 to 65535, got \(port)")
+        }
+        let fd = try _sockCreate()
+        var addr = try _sockAddr(host, Int(port))
+        try _sockBind(fd, &addr)
+        guard listen(fd, 128) == 0 else {
+            _sockClose(fd)
+            throw NewrError("http: cannot listen: " + _sockErrorText())
+        }
+        let realPort = _sockLocalPort(fd)
+        Swift.print("listening on \(host):\(realPort)")
+        fflush(stdout)
+        while true {
+            let cfd = accept(fd, nil, nil)
+            if cfd == _sockInvalid { continue }
+            _sockSetTimeouts(cfd, 60)
+            _httpHandleConnection(cfd)
+            _sockClose(cfd)
+        }
+    }
+
+    /// The fetch primitive behind `http.get` / `http.post` /
+    /// `http.request`: one request, whole-request timeout in
+    /// seconds (default 10, connect plus body). POST/request set
+    /// `Content-Type: application/json` unless the program sets
+    /// one; GET sets none. A 4xx/5xx status is a response, not a
+    /// throw: the caller reads `resp.status`. Anything else that
+    /// fails (an unreachable host, a timeout, a bad URL, a host
+    /// outside the allowlist) throws.
+    private static func _httpFetch(_ method: String, _ url: String,
+                                   _ body: String?, _ timeout: Int64,
+                                   _ headers: Dict<String>?,
+                                   _ shape: Any?) throws -> Any? {
+        guard _httpMethods.contains(method) else {
+            throw NewrError("http: invalid method " + _jsonString(method))
+        }
+        guard timeout > 0 else {
+            throw NewrError(
+                "http: timeout must be a positive number of seconds, "
+                + "got \(timeout)")
+        }
+        guard let schemeEnd = url.range(of: "://") else {
+            throw NewrError(
+                "http: fetch URL must start with http:// or https://, "
+                + "got " + _jsonString(url))
+        }
+        let scheme = url[url.startIndex..<schemeEnd.lowerBound]
+            .lowercased()
+        guard scheme == "http" || scheme == "https" else {
+            throw NewrError(
+                "http: fetch URL must start with http:// or https://, "
+                + "got " + _jsonString(url))
+        }
+        let rest = String(url[schemeEnd.upperBound...])
+        let authorityEnd = rest.firstIndex(of: "/") ?? rest.endIndex
+        let authority = String(rest[rest.startIndex..<authorityEnd])
+        let pathAndQuery = authorityEnd < rest.endIndex
+            ? String(rest[authorityEnd...]) : "/"
+        guard !authority.isEmpty else {
+            throw NewrError("http: fetch URL has no host: "
+                            + _jsonString(url))
+        }
+        guard !authority.contains("@") else {
+            throw NewrError(
+                "http: a URL must not carry userinfo; read the token "
+                + "from env and pass it as a header")
+        }
+        var host = authority
+        var port = scheme == "https" ? 443 : 80
+        if let colon = authority.lastIndex(of: ":") {
+            let after = authority[authority.index(after: colon)...]
+            if let p = Int(after), p >= 0 && p <= 65535 {
+                host = String(authority[authority.startIndex..<colon])
+                port = p
+            } else {
+                throw NewrError(
+                    "http: fetch URL must start with http:// or "
+                    + "https://, got " + _jsonString(url))
+            }
+        }
+        guard !host.isEmpty else {
+            throw NewrError("http: fetch URL has no host: "
+                            + _jsonString(url))
+        }
+        let lowerHost = host.lowercased()
+        guard _httpAllowlist.contains(lowerHost) else {
+            throw NewrError(
+                "http: fetch host " + _jsonString(lowerHost)
+                + " is not on the allowlist (localhost, 127.0.0.1)")
+        }
+        guard scheme == "http" else {
+            throw NewrError("http: https fetch is not supported "
+                            + "on Swift yet (no TLS in the socket client)")
+        }
+        var text = "\(method) \(pathAndQuery) HTTP/1.1\r\n"
+        text += "Host: \(host)"
+        if port != 80 { text += ":\(port)" }
+        text += "\r\n"
+        var hasContentType = false
+        if let headers = headers {
+            for (k, v) in headers._pairs {
+                // _pairs stores values as Any?; a Dict<String>
+                // only ever holds Strings (a non-String here
+                // would be a runtime bug, so it is skipped, not
+                // rendered as "Optional(...)").
+                guard let value = v as? String else { continue }
+                if k.lowercased() == "content-type" {
+                    hasContentType = true
+                }
+                text += "\(k): \(value)\r\n"
+            }
+        }
+        if let body = body {
+            if !hasContentType {
+                text += "Content-Type: application/json\r\n"
+            }
+            text += "Content-Length: \(body.utf8.count)\r\n"
+        }
+        text += "Connection: close\r\n\r\n"
+        if let body = body { text += body }
+        let requestBytes = [UInt8](text.utf8)
+        let status: Int
+        let respHeaders: Dict<String>
+        let respBody: String
+        do {
+            let fd = try _sockCreate()
+            defer { _sockClose(fd) }
+            _sockSetTimeouts(fd, timeout)
+            var addr = try _sockAddr(host, port)
+            try _sockConnect(fd, &addr)
+            try _sockSendAll(fd, requestBytes)
+            let reader = _SockReader(fd: fd)
+            guard let statusLine = reader.readLine() else {
+                throw NewrError("http: fetch \(method) \(url) failed: "
+                                + "connection closed")
+            }
+            let statusParts = String(decoding: statusLine, as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .split(separator: " ", omittingEmptySubsequences: true)
+            guard statusParts.count >= 2,
+                  let code = Int(statusParts[1]) else {
+                throw NewrError("http: fetch \(method) \(url) failed: "
+                                + "bad response")
+            }
+            status = code
+            respHeaders = Dict<String>()
+            while let line = reader.readLine() {
+                let header = String(decoding: line, as: UTF8.self)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if header.isEmpty { break }
+                guard let colon = header.firstIndex(of: ":") else {
+                    continue
+                }
+                let name = String(header[header.startIndex..<colon])
+                    .trimmingCharacters(in: .whitespaces)
+                let value = String(header[header.index(after: colon)...])
+                    .trimmingCharacters(in: .whitespaces)
+                if respHeaders.get(name) == nil {
+                    respHeaders.set(name, value)
+                }
+            }
+            var rawBody: [UInt8] = []
+            var lower: [String: String] = [:]
+            for (k, v) in respHeaders._pairs {
+                guard let value = v as? String else { continue }
+                if lower[k.lowercased()] == nil {
+                    lower[k.lowercased()] = value
+                }
+            }
+            if lower["transfer-encoding"]?.lowercased()
+                .contains("chunked") == true {
+                guard let chunked = reader.readChunked() else {
+                    throw NewrError("http: fetch \(method) \(url) "
+                                    + "failed: bad chunked body")
+                }
+                rawBody = chunked
+            } else if let lenText = lower["content-length"],
+                      let len = Int(lenText) {
+                if len > 0 {
+                    guard let exact = reader.readExact(len) else {
+                        throw NewrError("http: fetch \(method) \(url) "
+                                        + "failed: connection closed")
+                    }
+                    rawBody = exact
+                }
+            } else if let rest = reader.readAll() {
+                rawBody = rest
+            }
+            guard let decoded = String(bytes: rawBody, encoding: .utf8)
+            else {
+                throw NewrError("http: response body is not valid UTF-8")
+            }
+            respBody = decoded
+        } catch let e as NewrError {
+            // My own fetch errors pass through; a socket error
+            // (already "http: ...") is wrapped once, without
+            // doubling the prefix.
+            if e.message_.hasPrefix("http: fetch ") { throw e }
+            let inner = e.message_.hasPrefix("http: ")
+                ? String(e.message_.dropFirst(6)) : e.message_
+            throw NewrError("http: fetch \(method) \(url) failed: "
+                            + inner)
+        } catch {
+            throw NewrError("http: fetch \(method) \(url) failed: "
+                            + asError(error).message_)
+        }
+        let values = _DictBase()
+        values._set("status", Int64(status))
+        values._set("headers", respHeaders)
+        values._set("body", respBody)
+        return try _jsonDecodeValue(values, shape)
+    }
+
+    /// newr `http.get(url[, timeout[, headers]])`: GET, no body,
+    /// no Content-Type unless the program sets one.
+    static func httpGet(_ url: String, _ timeout: Int64 = 10,
+                        _ headers: Dict<String>? = nil,
+                        _ shape: Any?) throws -> Any? {
+        try _httpFetch("GET", url, nil, timeout, headers, shape)
+    }
+
+    /// newr `http.post(url, body[, timeout[, headers]])`.
+    static func httpPost(_ url: String, _ body: String,
+                         _ timeout: Int64 = 10,
+                         _ headers: Dict<String>? = nil,
+                         _ shape: Any?) throws -> Any? {
+        try _httpFetch("POST", url, body, timeout, headers, shape)
+    }
+
+    /// newr `http.request(method, url, body[, timeout[,
+    /// headers]])`: the generic fetch primitive.
+    static func httpRequest(_ method: String, _ url: String,
+                            _ body: String, _ timeout: Int64 = 10,
+                            _ headers: Dict<String>? = nil,
+                            _ shape: Any?) throws -> Any? {
+        try _httpFetch(method, url, body, timeout, headers, shape)
     }
 
     // ------------------------------------------------------------ ui (SPEC §12.8)

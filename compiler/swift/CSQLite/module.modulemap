@@ -1,0 +1,25 @@
+// The C module for the system SQLite library, for the Swift
+// runtime's `db.*` helpers (M9b).
+//
+// On Linux, swiftc ships no SQLite module: `import SQLite3`
+// only exists on Apple platforms (the system SDK). This module
+// map exposes the system header instead, so `compiler/
+// newr_rt.swift` can `import CSQLite` there. The header is the
+// system one (`/usr/include/sqlite3.h`, from libsqlite3-dev on
+// Debian/Ubuntu, sqlite-devel on RPM distros); the header itself
+// is NOT shipped here. The `link` directive links the system
+// libsqlite3, the same library the C runtime links.
+//
+// Compile with `-I compiler/swift` (the directory holding this
+// `CSQLite/` directory) and `-lsqlite3`: the conformance runner,
+// `newr build --app --target swift` and the CI examples step all
+// pass both when the program uses `db.*`. On macOS the runtime
+// uses `import SQLite3` instead and this directory is ignored.
+// On Windows Swift there is no system SQLite at all, so the db
+// section of the runtime is compiled out there and the
+// conformance runner skips `mod_db` on Windows.
+module CSQLite [system] {
+  header "/usr/include/sqlite3.h"
+  link "sqlite3"
+  export *
+}

@@ -983,11 +983,12 @@ jobs:
   # M9a: the Swift emitter job. One job per target; a failure here
   # never blocks the other targets' jobs, and vice versa.
   # Swift 6.2 is the pinned toolchain (the runtime was verified
-  # against it). The runtime core landed in M9a - db and http
-  # still land in M9b, so those programs SKIP in conformance and
-  # bot programs fail cleanly with E4001. Python is still needed -
-  # the compiler itself is Python, and the full suite includes the
-  # Python emitter tests too.
+  # against it). The runtime core landed in M9a and the db/http
+  # runtime in M9b, so Swift executes the whole conformance
+  # corpus (mod_db skips on Windows only, where Swift has no
+  # system SQLite); bot programs fail cleanly with E4001.
+  # Python is still needed - the compiler itself is Python, and
+  # the full suite includes the Python emitter tests too.
   swift-emitter:
     name: swift emitter (${{ matrix.os }}, Swift 6.2)
     runs-on: ${{ matrix.os }}
@@ -1020,18 +1021,17 @@ jobs:
       # The conformance harness builds every ok program with
       # `--target swift`, compiles the emitted Swift with swiftc
       # next to the runtime, runs it, and requires a PASS verdict
-      # from each (mod_db + the http pair SKIP until M9b).
+      # from each (mod_db skips on Windows only - no system
+      # SQLite there).
       - name: Conformance corpus (Swift)
         run: python conformance/run.py --target swift
 
-      # Build the non-bot, non-db examples, compile the emitted
-      # Swift together with the runtime, and run them. `newr build`
+      # Build the non-bot examples, compile the emitted Swift
+      # together with the runtime, and run them. `newr build`
       # writes the runtime next to the emitted file, so swiftc
-      # takes both files with -parse-as-library. The db example
-      # (todo) cannot compile yet - the db runtime lands in M9b.
-      # Bot programs fail cleanly with E4001 (the Swift bot
-      # emitter is not built yet) - that failure is asserted,
-      # not hidden.
+      # takes both files with -parse-as-library. Bot programs
+      # fail cleanly with E4001 (the Swift bot emitter is not
+      # built yet) - that failure is asserted, not hidden.
       - name: Build + run the examples (Swift)
         shell: bash
         run: |
@@ -1050,6 +1050,21 @@ jobs:
             echo "::error::hello_bot did not fail cleanly with E4001"
             exit 1
           fi
+
+      # The db example (todo) builds and runs on ubuntu/macOS
+      # (M9b): `newr build` writes the runtime AND the CSQLite
+      # module map next to the emitted file, so swiftc takes
+      # `-I .` for the map and `-lsqlite3` for the link. Windows
+      # Swift has no system SQLite, so the db section is compiled
+      # out there and todo is skipped (mod_db skips the same way
+      # in conformance).
+      - name: Build + run the db example (Swift, non-Windows)
+        if: matrix.os != 'windows-latest'
+        shell: bash
+        run: |
+          python newr build --target swift examples/todo.newr -o todo_out.swift
+          swiftc -parse-as-library -I . todo_out.swift newr_rt.swift -lsqlite3 -o todo_out
+          ./todo_out
 
       # The M9a goldens must match what the emitter produces right
       # now (compare-only; regeneration needs --bless, never by hand).
