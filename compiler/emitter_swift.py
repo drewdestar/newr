@@ -172,7 +172,8 @@ _RT_HELPERS = frozenset({
     "fileExists", "randomInt", "randomChoice", "randomShuffle",
     "eq", "range", "print", "input", "ok", "err", "chars", "splitStr",
     "strIndex", "strCmp", "absLong", "lenOf", "dictOf", "envGet", "envArgs",
-    "hashOf", "structHash", "jsonEncode", "jsonDecode", "httpRoute",
+    "hashOf", "structHash", "jsonEncode", "jsonDecode",
+    "jsonDecodeDict", "jsonDecodeDictOpt", "httpRoute",
     "httpServe", "httpGet", "httpPost", "httpRequest", "httpFetch",
     "uiText", "uiButton", "uiInput", "uiList", "uiImage", "uiRow",
     "uiColumn", "uiRender", "uiShow", "uiRun",
@@ -783,8 +784,8 @@ class _SwiftEmitter:
         with no module on the Type - the Type class has no module
         field) is found by searching the imported file modules for
         the declaration and qualifying with the module's namespace
-        name - the file STEM, not the import alias (the Kotlin
-        twin's K1 rule; conformance import_enum)."""
+        name - the capitalized file STEM, not the import alias
+        (the Kotlin twin's K1 rule; conformance import_enum)."""
         binding = self._lookup(name)
         if binding is not None and binding.kind in ("struct", "enum"):
             if binding.module:
@@ -794,7 +795,8 @@ class _SwiftEmitter:
             for decl in list(sub.structs) + list(sub.enums):
                 if decl.name == name:
                     stem = self.imported_modules.get(bound, bound)
-                    return f"{stem}.{self._mangle(name)}"
+                    return (f"{_swift_module_name(stem)}."
+                            f"{self._mangle(name)}")
         return self._mangle(name)
 
     # ------------------------------------------------------------ expressions
@@ -843,9 +845,12 @@ class _SwiftEmitter:
             # NewrRt.dictOf (not a Dictionary literal - newr dicts
             # are insertion-ordered and the runtime Dict preserves
             # it), with the pairs as alternating key/value
-            # arguments.
-            return (f"NewrRt.dictOf<{self._swift_boxed_type(val)}>"
-                    f"({', '.join(parts)})",
+            # arguments. The `as` cast pins the value type V: V
+            # appears only in dictOf's return type, and Swift
+            # cannot explicitly specialize a static method
+            # (`dictOf<Int64>(...)` is ignored with a warning).
+            return (f"(NewrRt.dictOf({', '.join(parts)}) as "
+                    f"NewrRt.Dict<{self._swift_boxed_type(val)}>)",
                     _PREC["primary"])
         if isinstance(node, A.BinOp):
             return self._emit_binop(node)
@@ -873,6 +878,14 @@ class _SwiftEmitter:
             inner = self.emit_expr(
                 node.expr, 0,
                 fn_target=inner_t if _is_fn(inner_t) else None)
+            # The closure body needs ONE `try`: when the inner
+            # expression already carries one (a leading `try`, or
+            # a parenthesised `(try ...)` inside a binary
+            # expression), adding another gives `try try ...`
+            # and a "no calls to throwing functions occur within
+            # 'try' expression" warning.
+            if inner.startswith("try ") or "(try " in inner:
+                return f"NewrRt.tryResult({{ {inner} }})", _PREC["primary"]
             return f"NewrRt.tryResult({{ try {inner} }})", _PREC["primary"]
         if isinstance(node, A.TCall):
             return self._emit_t_call(node)
@@ -975,46 +988,64 @@ class _SwiftEmitter:
             self._need_rt("lenOf")
             pt = _param(0, "Any?")
             return (f"{{ (x: {pt}) throws -> Int64 in "
-                    f"NewrRt.lenOf(x) }}",
+                    f"try NewrRt.lenOf(x) }}",
                     _PREC["primary"])
         if name == "min":
-            pt = _param(0, "Int64")
+            # The parameter type comes from the context when known;
+            # a bare `min` as a value has no known type, so the
+            # closure takes Any? (the type a `let` declares for it)
+            # and casts inside - otherwise the closure's concrete
+            # parameter type cannot be assigned to the let's Any?
+            # parameter type (Swift function types are invariant
+            # in their parameters).
+            pt = _param(0, "Any?")
             if pt == "String":
                 self._need_rt("strCmp")
                 body = "(NewrRt.strCmp(a, b) < 0 ? a : b)"
+            elif pt == "Any?":
+                body = ("((a as! Int64) < (b as! Int64) ? a : b)")
             else:
                 body = "(a < b ? a : b)"
             return (f"{{ (a: {pt}, b: {pt}) throws -> {pt} in {body} }}",
                     _PREC["primary"])
         if name == "max":
-            pt = _param(0, "Int64")
+            pt = _param(0, "Any?")
             if pt == "String":
                 self._need_rt("strCmp")
                 body = "(NewrRt.strCmp(a, b) < 0 ? b : a)"
+            elif pt == "Any?":
+                body = ("((a as! Int64) < (b as! Int64) ? b : a)")
             else:
                 body = "(a < b ? b : a)"
             return (f"{{ (a: {pt}, b: {pt}) throws -> {pt} in {body} }}",
                     _PREC["primary"])
         if name == "abs":
             # int -> absLong, float -> abs; the context type
-            # decides (the fallback is the int form).
+            # decides (the fallback is the int form). A bare `abs`
+            # as a value takes Any? and casts inside (see `min`).
             if fn_target is not None and _is_fn(fn_target) and \
                     _is_float(fn_target.params[0]):
                 return ("{ (x: Double) throws -> Double in Swift.abs(x) }",
                         _PREC["primary"])
+            pt = _param(0, "Any?")
             self._need_rt("absLong")
-            return ("{ (x: Int64) throws -> Int64 in "
-                    "NewrRt.absLong(x) }",
+            arg = "x" if pt == "Int64" else "x as! Int64"
+            return (f"{{ (x: {pt}) throws -> Int64 in "
+                    f"try NewrRt.absLong({arg}) }}",
                     _PREC["primary"])
         if name == "round":
             self._need_rt("roundHalfAway")
-            return ("{ (x: Double) throws -> Int64 in "
-                    "NewrRt.roundHalfAway(x) }",
+            pt = _param(0, "Any?")
+            arg = "x" if pt == "Double" else "x as! Double"
+            return (f"{{ (x: {pt}) throws -> Int64 in "
+                    f"try NewrRt.roundHalfAway({arg}) }}",
                     _PREC["primary"])
         if name == "range":
             self._need_rt("range")
-            return ("{ (x: Int64) throws -> [Int64] in "
-                    "NewrRt.range(x) }",
+            pt = _param(0, "Any?")
+            arg = "x" if pt == "Int64" else "x as! Int64"
+            return (f"{{ (x: {pt}) throws -> [Int64] in "
+                    f"try NewrRt.range({arg}) }}",
                     _PREC["primary"])
         if name == "set":
             return ("{ (xs: [Any?]) throws -> Set<AnyHashable> in "
@@ -1083,6 +1114,31 @@ class _SwiftEmitter:
 
     # ------------------------------------------------------------ operators
 
+    def _paren_leading_try(self, text: str) -> str:
+        """Parenthesise an expression whose text starts with `try `.
+
+        Swift forbids `try` to the right of a non-assignment
+        operator (`a != try b()` is an error), so a throwing call
+        used as the right operand of a binary operator must be
+        wrapped: `(try b())`. A `try` at the START of an operand
+        is fine (it marks the whole operator expression), so the
+        left operand is left alone.
+        """
+        if text.startswith("try "):
+            return f"({text})"
+        return text
+
+    def _text_may_throw(self, text: str) -> bool:
+        """Whether emitted text contains a throwing call: a leading
+        `try `, or a parenthesised `(try ...)` (the shape
+        `_paren_leading_try` produces). Used by the `and`/`or`
+        lowering, where the whole `&&`/`||` must be marked. A
+        string literal containing `(try ` would false-positive
+        (a spurious `try`, i.e. a warning, not an error); no
+        conformance program does that.
+        """
+        return text.startswith("try ") or "(try " in text
+
     def _emit_binop(self, node: A.BinOp) -> tuple[str, int]:
         op = node.op
         if op == "??":
@@ -1106,6 +1162,19 @@ class _SwiftEmitter:
             prec = _BINOP_PREC["&&" if op == "and" else "||"]
             left = self.emit_expr(node.left, prec)
             right = self.emit_expr(node.right, prec + 1)
+            if self._text_may_throw(left) or self._text_may_throw(right):
+                # `&&`/`||` are rethrows operators: the whole
+                # expression must be marked with `try`, and a `try`
+                # after `&&`/`||` is not allowed - so the `try`
+                # goes at the front, and a leading `try` on an
+                # operand is stripped (the front `try` covers it;
+                # leaving it would put `try` after the operator).
+                if left.startswith("try "):
+                    left = left[4:]
+                if right.startswith("try "):
+                    right = right[4:]
+                return (f"try {left} "
+                        f"{'&&' if op == 'and' else '||'} {right}", prec)
             return f"{left} {'&&' if op == 'and' else '||'} {right}", prec
         if op == "in":
             rt = self._type_of(node.right)
@@ -1154,13 +1223,15 @@ class _SwiftEmitter:
                     # Struct/enum `==` is synthesized by Swift
                     # (Equatable) - bare `==` is correct.
                     jsop = "==" if op == "==" else "!="
-                    return f"{left} {jsop} {right}", prec
+                    return (f"{left} {jsop} "
+                            f"{self._paren_leading_try(right)}", prec)
                 # `==` on optionals: Swift allows `Optional == T`
                 # and `Optional == Optional` directly, and `==` on
                 # Strings is value equality - bare `==` is correct
                 # for primitives, strings, errors and functions.
                 jsop = "==" if op == "==" else "!="
-                return f"{left} {jsop} {right}", prec
+                return (f"{left} {jsop} "
+                        f"{self._paren_leading_try(right)}", prec)
             # Ordering: strings compare by Unicode code point
             # (NewrRt.strCmp); Swift's String comparison is by
             # extended grapheme cluster and orders differently for
@@ -1172,7 +1243,8 @@ class _SwiftEmitter:
                        ">=": ">= 0"}[op]
                 return f"(NewrRt.strCmp({left}, {right}) {cmp})", prec
             jsop = {"<": "<", "<=": "<=", ">": ">", ">=": ">="}[op]
-            return f"{left} {jsop} {right}", prec
+            return (f"{left} {jsop} "
+                    f"{self._paren_leading_try(right)}", prec)
         # Arithmetic: the result type decides checked vs bare.
         result = self._type_of(node)
         prec = _BINOP_PREC[op]
@@ -1210,7 +1282,8 @@ class _SwiftEmitter:
                         f"count: Int({right}))", prec)
             return (f"String(repeating: {right}, "
                     f"count: Int({left}))", prec)
-        return f"{left} {op} {right}", prec
+        return (f"{left} {op} "
+                f"{self._paren_leading_try(right)}", prec)
 
     def _emit_unary(self, node: A.UnaryOp) -> tuple[str, int]:
         if node.op == "not":
@@ -1218,7 +1291,11 @@ class _SwiftEmitter:
             # looser than `==`): `!a == b` is `(!a) == b` in Swift.
             # Parenthesise any operand that is not a primary, so
             # `not a == b` reads `!(a == b)` as newr reads it.
+            # A throwing operand is parenthesised too: `!try f()`
+            # is a syntax error (`try` may not follow `!`).
             text, prec = self._emit_expr(node.operand)
+            if text.startswith("try "):
+                return f"!({text})", _PREC["primary"]
             if prec < _PREC["primary"]:
                 return f"!({text})", _PREC["primary"]
             return f"!{text}", _PREC["unary"]
@@ -1240,9 +1317,11 @@ class _SwiftEmitter:
         operand = self.emit_expr(node.operand, _PREC["pow"])
         # Swift traps: `--x` is not an operator in Swift, but a
         # `**` operand or a unary operand still needs parens
-        # (`-(powInt(a, 2))`, `-(-x)`).
+        # (`-(powInt(a, 2))`, `-(-x)`). A throwing operand is
+        # parenthesised too: `-try f()` is a syntax error.
         if (isinstance(node.operand, A.BinOp) and node.operand.op == "**") \
-                or isinstance(node.operand, A.UnaryOp):
+                or isinstance(node.operand, A.UnaryOp) \
+                or operand.startswith("try "):
             return f"-({operand})", _PREC["primary"]
         return f"-{operand}", _PREC["unary"]
 
@@ -1323,23 +1402,27 @@ class _SwiftEmitter:
         if name == "range":
             self._need_rt("range")
             args = [self.emit_expr(a, 0) for a in node.args]
-            return f"NewrRt.range({', '.join(args)})", _PREC["primary"]
+            return f"try NewrRt.range({', '.join(args)})", _PREC["primary"]
         if name == "set":
             arg = self.emit_expr(node.args[0], 0)
             return f"Set({arg})", _PREC["primary"]
         if name == "ok":
             self._need_rt("ok")
-            t = self._type_of(node)
-            # The runtime's ok is `ok<T>(T value)` - ONE type
-            # parameter (the error type is fixed to NewrError).
-            return (f"NewrRt.ok<{self._swift_boxed_type(t.params[0])}>("
-                    f"{self.emit_expr(node.args[0], 0)})",
+            # No explicit specialization: Swift cannot explicitly
+            # specialize a static method (`NewrRt.ok<Int64>(...)`
+            # is ignored with a warning), and T is inferred from
+            # the value argument - or from the context for ok(nil).
+            return (f"NewrRt.ok({self.emit_expr(node.args[0], 0)})",
                     _PREC["primary"])
         if name == "err":
             self._need_rt("err")
-            t = self._type_of(node)
-            return (f"NewrRt.err<{self._swift_boxed_type(t.params[0])}>("
-                    f"{self.emit_expr(node.args[0], 0)})",
+            # T appears only in err's return type, so it cannot
+            # be inferred from the argument - and Swift cannot
+            # explicitly specialize a static method. The `as`
+            # cast pins T to the call's static type.
+            cast = self._swift_boxed_type(self._type_of(node))
+            return (f"(NewrRt.err({self.emit_expr(node.args[0], 0)}) "
+                    f"as {cast})",
                     _PREC["primary"])
         binding = self._lookup(name)
         if binding is not None and binding.kind == "struct":
@@ -1422,8 +1505,13 @@ class _SwiftEmitter:
                 parts.append(self._propagate_unwrapped(arg))
                 all_str = False
                 continue
-            t = self._type_of(arg)
-            if not _is_str(t):
+            # An untyped argument (a checker gap: a call to a bare
+            # `abs` as a value has no type, because its return is
+            # int-or-float) is treated as not-a-string, so the print
+            # goes through the runtime helper, which renders any
+            # value via toStr.
+            t = self._type_or_none(arg)
+            if t is None or not _is_str(t):
                 all_str = False
             parts.append(self.emit_expr(arg, 0))
         if all_str:
@@ -1566,13 +1654,17 @@ class _SwiftEmitter:
 
     def _file_module_class(self, binding: _Binding) -> str:
         """The Swift namespace name for a file-module import: the
-        file STEM, not the import alias (K1 - one namespace enum
-        per file, named after the stem). For `import "h_fn.newr"
-        as h` the namespace is `h_fn`, so every reference to the
-        module must use the stem; using the alias emits `h.…`
-        against a namespace named `h_fn` and does not compile."""
+        file STEM capitalized (`_swift_module_name`), not the
+        import alias and not the bare stem (K1 - one namespace
+        enum per file, named after the stem). For
+        `import "h_fn.newr" as h` the namespace is `H_fn`, so every
+        reference to the module must use that name; using the alias
+        emits `h.…` against a namespace named `H_fn` and does not
+        compile, and using the bare stem emits `h_fn.…` against
+        the same namespace and does not compile either."""
         if binding.kind == "file-module":
-            return self.imported_modules.get(binding.swift, binding.swift)
+            stem = self.imported_modules.get(binding.swift, binding.swift)
+            return _swift_module_name(stem)
         return binding.swift
 
     def _imported_enum(self, node: A.Member):
@@ -1727,9 +1819,13 @@ class _SwiftEmitter:
     def _emit_math_member(self, node: A.Member) -> tuple[str, int]:
         if node.name in ("pi", "e"):
             # Swift has no `Double.e`; the literal is the
-            # correctly-rounded double for e.
+            # correctly-rounded double for e. The `as Double`
+            # matters: a bare `2.718281828459045` in a comparison
+            # against another literal is ambiguous (Foundation's
+            # NSNumber/Decimal `<` compete with Double's), while
+            # `Double.pi` is already typed.
             return ("Double.pi" if node.name == "pi"
-                    else "2.718281828459045",
+                    else "(2.718281828459045 as Double)",
                     _PREC["primary"])
         self._fail(f"math has no member `{node.name}`")
 
@@ -1975,8 +2071,11 @@ class _SwiftEmitter:
             if name == "add":
                 return f"{obj_text}.insert({args[0]})", _PREC["primary"]
             if name == "remove":
+                # setRemove takes the set `inout` (Swift sets are
+                # value types, unlike the Kotlin twin's mutable
+                # sets) and throws KeyError for a missing element.
                 self._need_rt("setRemove")
-                return f"NewrRt.setRemove({obj_text}, {args[0]})", \
+                return f"try NewrRt.setRemove(&{obj_text}, {args[0]})", \
                     _PREC["primary"]
             if name == "contains":
                 return f"{obj_text}.contains({args[0]})", _PREC["primary"]
@@ -2745,6 +2844,13 @@ class _SwiftEmitter:
         binding = self._lookup(stmt.name)
         if binding is None:
             self._fail(f"assignment to unknown name `{stmt.name}`")
+        if stmt.op == "=" and isinstance(stmt.value, A.Name) and \
+                stmt.value.name == stmt.name:
+            # Swift 6 rejects `x = x` ("assigning a variable to
+            # itself") as an error, so a self-assignment emits
+            # nothing: it is a no-op in newr too (conformance
+            # arith_int.newr).
+            return []
         if isinstance(stmt.value, A.Propagate):
             value = self._propagate_unwrapped(stmt.value)
         else:
@@ -2803,6 +2909,17 @@ class _SwiftEmitter:
         # (it cannot see the loop variable - `for x in x` reads the
         # enclosing `x`).
         iterable = self.emit_expr(stmt.iterable, 0)
+        if isinstance(stmt.iterable, A.ListLit) and \
+                it_type.name == "list" and it_type.params and \
+                _is_int(elem) and not elem.nullable:
+            # A list literal has no contextual type in a for header,
+            # so `[1, 2, 3]` infers `[Int]` and the loop variable
+            # becomes `Int` while newr says `Int64` (conformance
+            # control_for.newr). The `as [Int64]` cast pins the
+            # element type; a variable or call iterable already
+            # carries its type and needs no cast.
+            iterable = (f"({iterable} as "
+                        f"[{self._swift_boxed_type(elem)}])")
         self._push_scope()
         binding = self._bind(stmt.var, type=elem, kind="local")
         if it_type.name == "dict":
@@ -3120,11 +3237,19 @@ class _SwiftEmitter:
                         if var.name == pattern.variant:
                             fields = var.fields
                             break
-                pats = ", ".join("_" for _ in fields)
-                cond = (f"({{ () -> Bool in switch {expr_text} {{ "
-                        f"case .{self._mangle(pattern.variant)}"
-                        f"({pats}): return true; "
-                        f"default: return false }} }}())")
+                if fields:
+                    pats = ", ".join("_" for _ in fields)
+                    cond = (f"({{ () -> Bool in switch {expr_text} {{ "
+                            f"case .{self._mangle(pattern.variant)}"
+                            f"({pats}): return true; "
+                            f"default: return false }} }}())")
+                else:
+                    # A bare variant takes no parens: `case .Dot:`
+                    # (`case .Dot():` does not compile).
+                    cond = (f"({{ () -> Bool in switch {expr_text} {{ "
+                            f"case .{self._mangle(pattern.variant)}"
+                            f": return true; "
+                            f"default: return false }} }}())")
             bindings: list = []
             enum = self._find_enum_decl(pattern.enum_name)
             fields = {}
@@ -3241,7 +3366,10 @@ class _SwiftEmitter:
                     "  return",
                     "}",
                 ])
-                return f"{temp}.okValue"
+                # The unwrapped value lives in `._value` (the
+                # Kotlin twin's spelling; there is no `.okValue`
+                # field on either runtime's Result).
+                return f"{temp}._value"
             if t.nullable and t.name != "Result":
                 self._hoists_add([
                     f"let {temp}: {temp_type} = {text}",
@@ -3249,7 +3377,10 @@ class _SwiftEmitter:
                     "  return",
                     "}",
                 ])
-                return temp
+                # Swift does not narrow a `let` optional after an
+                # `if == nil { return }` check (Kotlin's smart
+                # cast does), so the use site force-unwraps.
+                return f"{temp}!"
             if t.name == "Result" and t.nullable:
                 self._fail("`?` on a nullable `Result` has no defined "
                            "meaning (G-M2-6) - unwrap it first, then "
@@ -3270,7 +3401,7 @@ class _SwiftEmitter:
                 f"  return {temp}",
                 "}",
             ])
-            return f"{temp}.okValue"
+            return f"{temp}._value"
         if t.nullable:
             if ret is None or not ret.nullable:
                 self._fail("`?` on a nullable value inside a function "
@@ -3282,7 +3413,10 @@ class _SwiftEmitter:
                 "  return nil",
                 "}",
             ])
-            return temp
+            # Swift does not narrow a `let` optional after an
+            # `if == nil { return }` check (Kotlin's smart cast
+            # does), so the use site force-unwraps.
+            return f"{temp}!"
         self._fail("`?` needs a `Result[T, E]` or a `T?` value")
 
     # ------------------------------------------------------------ module calls
@@ -3314,7 +3448,12 @@ class _SwiftEmitter:
                                 f"({', '.join(parts)})", _PREC["primary"])
             args = [self.emit_expr(a, 0) for a in node.args]
             kwargs = self._emit_module_kwargs(node, sub)
-            return (f"{ref}.{self._mangle(name)}"
+            # Every newr function can throw, and a file module's
+            # functions are `static func ... throws` - so the call
+            # takes `try`, exactly like a local user-fn call. (The
+            # struct-construction path above takes none: the
+            # memberwise initializer does not throw.)
+            return (f"try {ref}.{self._mangle(name)}"
                     f"({', '.join(args + kwargs)})", _PREC["primary"])
         real = binding.module or binding.swift
         if real == "file":
@@ -3376,14 +3515,16 @@ class _SwiftEmitter:
         (the alias, when the import is aliased)."""
         if real == "math":
             if name == "sqrt":
-                return f"{args[0]}.squareRoot()", _PREC["primary"]
+                # Parenthesised: `-4.0.squareRoot()` parses as
+                # `-(4.0.squareRoot())`, not `(-4.0).squareRoot()`.
+                return f"({args[0]}).squareRoot()", _PREC["primary"]
             if name == "floor":
                 self._need_rt("toInt")
-                return (f"try NewrRt.toInt({args[0]}.rounded(.down))",
+                return (f"try NewrRt.toInt(({args[0]}).rounded(.down))",
                         _PREC["primary"])
             if name == "ceil":
                 self._need_rt("toInt")
-                return (f"try NewrRt.toInt({args[0]}.rounded(.up))",
+                return (f"try NewrRt.toInt(({args[0]}).rounded(.up))",
                         _PREC["primary"])
         if real == "time":
             if name == "now":
@@ -3396,20 +3537,25 @@ class _SwiftEmitter:
                         _PREC["primary"])
             if name == "format":
                 self._need_rt("timeFormat")
-                return f"NewrRt.timeFormat({args[0]}, {args[1]})", \
-                    _PREC["primary"]
+                return (f"try NewrRt.timeFormat({args[0]}, {args[1]})",
+                        _PREC["primary"])
         if real == "random":
             if name == "int":
                 self._need_rt("randomInt")
-                return f"NewrRt.randomInt({args[0]}, {args[1]})", \
-                    _PREC["primary"]
+                return (f"try NewrRt.randomInt({args[0]}, {args[1]})",
+                        _PREC["primary"])
             if name == "choice":
                 self._need_rt("randomChoice")
-                return f"NewrRt.randomChoice({args[0]})", _PREC["primary"]
+                return (f"try NewrRt.randomChoice({args[0]})",
+                        _PREC["primary"])
             if name == "shuffle":
+                # randomShuffle takes the list `inout` (Swift
+                # arrays are value types, unlike the Kotlin
+                # twin's mutable lists). It never throws (a
+                # shuffle cannot fail), so no `try` here.
                 self._need_rt("randomShuffle")
-                return f"NewrRt.randomShuffle({args[0]})", \
-                    _PREC["primary"]
+                return (f"NewrRt.randomShuffle(&{args[0]})",
+                        _PREC["primary"])
         if real == "env":
             if name == "get":
                 self._need_rt("envGet")
@@ -3525,10 +3671,14 @@ class _SwiftEmitter:
         `["dict", value]`, a struct is `["struct", factory,
         [["field", shape], ...]]` in declaration order, where
         `factory` is a closure building the struct from its field
-        values in order (`{ (vals: [Any?]) -> Todo in Todo(title:
-        vals[0] as! String, ...) }`). The runtime walks the shape
-        for json.encode/decode and for building the http
-        request/response structs."""
+        values in order (`{ (vals: [Any?]) -> Any? in Todo(title:
+        vals[0] as! String, ...) }`). The factory returns `Any?`,
+        not the struct type: Swift function types are reified, so
+        a `([Any?]) -> Todo` closure cannot be cast to
+        `([Any?]) -> Any?` at runtime (verified by probe - the
+        cast returns nil), while the `Any?` form casts cleanly.
+        The runtime walks the shape for json.encode/decode and
+        for building the http request/response structs."""
         if t.nullable:
             inner = Type(t.name, t.params)
             return f"[\"?\", {self._shape_literal(inner)}]"
@@ -3555,7 +3705,7 @@ class _SwiftEmitter:
             f"{self._mangle(f.name)}: vals[{i}] as! "
             f"{self._swift_boxed_type(f.type)}"
             for i, f in enumerate(decl.fields))
-        factory = (f"{{ (vals: [Any?]) -> {swift_name} in "
+        factory = (f"{{ (vals: [Any?]) -> Any? in "
                    f"{swift_name}({casts}) }}")
         return (f"[\"struct\", {factory}, "
                 f"[{fields}]]")
@@ -3649,6 +3799,26 @@ class _SwiftEmitter:
             t = self._type_of(node)
             shape = self._shape_literal(t)
             cast = self._swift_boxed_type(t)
+            if t.name == "dict" and len(t.params) == 2:
+                # A dict-typed decode goes through jsonDecodeDict
+                # (jsonDecodeDictOpt for a nullable dict): the
+                # runtime cannot name `V` itself, so the emitted
+                # builder closure converts the decoded `_DictBase`
+                # into the typed `Dict<V>` (see newr_rt.swift).
+                # The builder names the non-nullable dict type -
+                # the nullable case wraps it in Optional on return.
+                dict_type = ("NewrRt.Dict<"
+                             f"{self._swift_boxed_type(t.params[1])}>")
+                builder = (f"{{ (base: NewrRt._DictBase) throws -> "
+                           f"{dict_type} in try {dict_type}"
+                           f"(fromBase: base) }}")
+                if t.nullable:
+                    self._need_rt("jsonDecodeDictOpt")
+                    return (f"try NewrRt.jsonDecodeDictOpt({args[0]}, "
+                            f"{shape}, {builder})", _PREC["primary"])
+                self._need_rt("jsonDecodeDict")
+                return (f"try NewrRt.jsonDecodeDict({args[0]}, "
+                        f"{shape}, {builder})", _PREC["primary"])
             self._need_rt("jsonDecode")
             return (f"(try NewrRt.jsonDecode({args[0]}, {shape}) "
                     f"as! {cast})", _PREC["primary"])
@@ -3667,9 +3837,16 @@ class _SwiftEmitter:
         module docstring)."""
         name = node.func.name
         if name in ("text", "button", "input", "list", "image", "row",
-                    "column", "render", "show", "run"):
+                    "column"):
             self._need_rt(f"ui{name.capitalize()}")
             return (f"NewrRt.ui{name.capitalize()}({', '.join(args)})",
+                    _PREC["primary"])
+        if name in ("render", "show", "run"):
+            # uiRender/uiShow/uiRun throw (an unknown widget kind,
+            # or a throwing view closure), so the call takes `try`.
+            self._need_rt(f"ui{name.capitalize()}")
+            return (f"try NewrRt.ui{name.capitalize()}"
+                    f"({', '.join(args)})",
                     _PREC["primary"])
         self._fail(f"module `ui` has no function `{name}`")
 
@@ -3723,8 +3900,14 @@ class _SwiftEmitter:
             self._need_rt("envArgs")
             return "NewrRt.envArgs()", _PREC["primary"]
         if real == "math" and node.name in ("pi", "e"):
+            # Swift has no `Double.e`; the literal is the
+            # correctly-rounded double for e. The `as Double`
+            # matters: a bare `2.718281828459045` in a comparison
+            # against another literal is ambiguous (Foundation's
+            # NSNumber/Decimal `<` compete with Double's), while
+            # `Double.pi` is already typed.
             return ("Double.pi" if node.name == "pi"
-                    else "2.718281828459045",
+                    else "(2.718281828459045 as Double)",
                     _PREC["primary"])
         if binding.kind == "file-module":
             # An imported `pub const` / `pub let` used as a value
@@ -3890,8 +4073,9 @@ class _SwiftEmitter:
                        "should have rejected it)")
         self._need_rt("dictOf")
         args = ", ".join([_swift_str(node.key), locale,
-                          "NewrRt.dictOf<Any?>("
-                          + ", ".join(kwargs) + ")"])
+                          "(NewrRt.dictOf("
+                          + ", ".join(kwargs)
+                          + ") as NewrRt.Dict<Any?>)"])
         return f"_t({args})", _PREC["primary"]
 
     def _emit_embed(self, node: A.EmbedExpr) -> tuple[str, int]:
@@ -3928,7 +4112,11 @@ class _SwiftEmitter:
         self._fn_used = set()
         params = [self._bind_fresh(prm.name, type=prm.type, kind="param")
                   for prm in decl.params]
-        sig = ", ".join(f"{b.swift}: {self._swift_type(b.type)}"
+        # Parameters take `_` (no external label): newr calls are
+        # positional, so `add(2, 2)` must compile against
+        # `func add(_ a: Int64, _ b: Int64)` - without the `_`,
+        # Swift requires `add(a: 2, b: 2)` at every call site.
+        sig = ", ".join(f"_ {b.swift}: {self._swift_type(b.type)}"
                         for b in params)
         requires: list = []
         ensures: list = []
@@ -3959,7 +4147,12 @@ class _SwiftEmitter:
         if requires or ensures:
             # The contract checks below throw NewrError.
             self._need_rt("NewrError")
-        lines = [f"{p}func {swift_name}({sig}) throws{ret_text} {{"]
+        # A file module's functions live in its namespace enum, so
+        # they are `static` (a plain `func` there is an instance
+        # method, and `Helpers.triple(7)` does not compile); the
+        # entry file's functions are free functions.
+        static = "" if self._is_main_file else "static "
+        lines = [f"{p}{static}func {swift_name}({sig}) throws{ret_text} {{"]
         bp = "  " * (indent + 1)
         body_lines: list[str] = []
         if ensures:
@@ -4075,18 +4268,27 @@ class _SwiftEmitter:
         The `description` renders the newr form (`Point(x: 1, y:
         2)`, field values through `NewrRt.toStr`). Fields are
         `let` - newr structs are immutable. An empty struct gets
-        a trivial `==` and `description`."""
+        a trivial `==` and `description`. Every struct is also
+        `Hashable` (a struct must be usable in a `set`, e.g.
+        `Set<Point>` in type_model.newr): the `hash(into:)` is
+        manual, through `NewrRt.structHash` - Swift only
+        synthesizes it when every field is Hashable, and a field
+        may be a Result, dict or fn, which are not."""
         p = "  " * indent
         binding = self._lookup(decl.name)
         swift_name = binding.swift if binding is not None \
             else self._mangle(decl.name)
         self._need_rt("toStr")
+        self._need_rt("structHash")
         if not decl.fields:
             return [
-                f"{p}struct {swift_name}: Equatable, "
+                f"{p}struct {swift_name}: Equatable, Hashable, "
                 f"CustomStringConvertible {{",
                 f"{p}  static func == (lhs: {swift_name}, "
                 f"rhs: {swift_name}) -> Bool {{ true }}",
+                f"{p}  func hash(into hasher: inout Hasher) {{",
+                f"{p}    hasher.combine(NewrRt.structHash())",
+                f"{p}  }}",
                 f"{p}  var description: String {{ \"{swift_name}()\" }}",
                 f"{p}}}",
             ]
@@ -4105,13 +4307,18 @@ class _SwiftEmitter:
                 eq_parts.append(f"NewrRt.eq({lhs}, {rhs})")
             else:
                 eq_parts.append(f"{lhs} == {rhs}")
+        hash_fields = ", ".join(self._mangle(f.name)
+                                for f in decl.fields)
         lines = [
-            f"{p}struct {swift_name}: Equatable, "
+            f"{p}struct {swift_name}: Equatable, Hashable, "
             f"CustomStringConvertible {{",
             params,
             f"{p}  static func == (lhs: {swift_name}, "
             f"rhs: {swift_name}) -> Bool {{",
             f"{p}    return {' && '.join(eq_parts)}",
+            f"{p}  }}",
+            f"{p}  func hash(into hasher: inout Hasher) {{",
+            f"{p}    hasher.combine(NewrRt.structHash({hash_fields}))",
             f"{p}  }}",
             f"{p}  var description: String {{",
             f"{p}    return \"{swift_name}({parts})\"",
@@ -4136,7 +4343,12 @@ class _SwiftEmitter:
         Result, dict, object or fn - those compare through
         `NewrRt.eq`). The `description` renders the newr form
         (`Shape.Circle(radius: 1.5)` / `Color.Red` for a bare
-        variant)."""
+        variant). Every enum is also `Hashable` (an enum value
+        must be usable in a `set`): plain enums synthesize the
+        hash, fielded enums get a manual `hash(into:)` - the
+        variant name plus `NewrRt.hashOf` per field, consistent
+        with the manual `==` - because Swift only synthesizes it
+        when every associated value is Hashable."""
         p = "  " * indent
         binding = self._lookup(decl.name)
         swift_name = binding.swift if binding is not None \
@@ -4150,7 +4362,7 @@ class _SwiftEmitter:
                 f"\"{swift_name}.{v.name}\""
                 for v in decl.variants)
             return [
-                f"{p}enum {swift_name}: Equatable, "
+                f"{p}enum {swift_name}: Equatable, Hashable, "
                 f"CustomStringConvertible {{",
                 f"{p}  case {cases}",
                 f"{p}  var description: String {{",
@@ -4158,7 +4370,7 @@ class _SwiftEmitter:
                 f"{p}  }}",
                 f"{p}}}",
             ]
-        lines = [f"{p}enum {swift_name}: Equatable, "
+        lines = [f"{p}enum {swift_name}: Equatable, Hashable, "
                  f"CustomStringConvertible {{"]
         for variant in decl.variants:
             vname = self._mangle(variant.name)
@@ -4195,6 +4407,26 @@ class _SwiftEmitter:
                          f".{vname}({rhs_pats})): "
                          f"return {' && '.join(cmps)}")
         lines.append(f"{p}    default: return false")
+        lines.append(f"{p}    }}")
+        lines.append(f"{p}  }}")
+        # Manual hash(into:): the variant name plus hashOf per
+        # field - consistent with the manual == above.
+        self._need_rt("hashOf")
+        lines.append(f"{p}  func hash(into hasher: inout Hasher) {{")
+        lines.append(f"{p}    switch self {{")
+        for variant in decl.variants:
+            vname = self._mangle(variant.name)
+            if not variant.fields:
+                lines.append(f"{p}    case .{vname}: "
+                             f"hasher.combine(\"{variant.name}\")")
+                continue
+            pats = ", ".join(
+                f"let h{i}" for i in range(len(variant.fields)))
+            lines.append(f"{p}    case .{vname}({pats}): "
+                         f"hasher.combine(\"{variant.name}\")")
+            for i in range(len(variant.fields)):
+                lines.append(f"{p}      hasher.combine("
+                             f"NewrRt.hashOf(h{i}))")
         lines.append(f"{p}    }}")
         lines.append(f"{p}  }}")
         # description: the newr form per variant.

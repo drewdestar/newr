@@ -6,23 +6,26 @@ import Foundation
 var h: Int64! = nil
 
 
-struct Todo: Equatable, CustomStringConvertible {
+struct Todo: Equatable, Hashable, CustomStringConvertible {
   let id: Int64
   let title: String
   let done: Bool
   static func == (lhs: Todo, rhs: Todo) -> Bool {
     return lhs.id == rhs.id && lhs.title == rhs.title && lhs.done == rhs.done
   }
+  func hash(into hasher: inout Hasher) {
+    hasher.combine(NewrRt.structHash(id, title, done))
+  }
   var description: String {
     return "Todo(id: \(NewrRt.toStr(id)), title: \(NewrRt.toStr(title)), done: \(NewrRt.toStr(done)))"
   }
 }
 
-func add_todo(handle: Int64, title: String) throws {
+func add_todo(_ handle: Int64, _ title: String) throws {
   try NewrRt.dbExec(handle, "INSERT INTO todos (title, done) VALUES (?, ?)", [title, false])
 }
 
-func list_todos(handle: Int64) throws {
+func list_todos(_ handle: Int64) throws {
   var todos: [Todo] = try NewrRt.dbQuery(handle, "SELECT id, title, done FROM todos ORDER BY id", [], ["id", "title", "done"], ["int", "str", "bool"]).map { row in Todo(id: row[0] as! Int64, title: row[1] as! String, done: row[2] as! Bool) }
   for todo in todos {
     if todo.done {

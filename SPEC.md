@@ -2185,16 +2185,18 @@ Elixir/Ruby/PHP (libraries alive, niche demand). **Not viable:** Crystal,
 Lua, Javacord (dead 2023). **NEVER:** Disnake (CONTRIBUTING bans ALL LLM
 contributions repo-wide, verified verbatim).
 
-**Swift status (30 Nov 2026, by user order - this supersedes the old
+**Swift status (4 Dec 2026, M9a - this supersedes the old
 "re-check ~May 2027" trigger):** the core emitter is complete
-(`compiler/emitter_swift.py`): it emits all 101 conformance programs
-without error, and 4 goldens are pinned (`goldens/swift/`). Execution is
-pending on one thing that does not exist yet - `compiler/newr_rt.swift`
-(a Swift 6.2 toolchain is installed on this VM at `~/swift` since
-1 Dec 2026, and the `-parse-as-library` fix in the same commit
-unblocked plain-program compilation) - so the
-conformance run is emit-only until the runtime lands. The bot emitter is NOT
-built: bot programs fail cleanly with E4001. SwiftDisc 2.5.0 is the
+(`compiler/emitter_swift.py`) and the runtime core landed
+(`compiler/newr_rt.swift`, ~2800 lines, Swift 6.2, typechecks with
+0 warnings): it covers everything except `db.*` (SQLite C interop)
+and `http.*` (server + fetch), which land in M9b. Conformance is
+98/101 executed with 0 failures (mod_db + the http pair SKIP until
+M9b), and 4 goldens are pinned (`goldens/swift/`). A `swift-emitter`
+CI job runs the full suite, the Swift conformance corpus, the
+examples and the goldens on ubuntu/macos/windows with Swift 6.2.
+The bot emitter is NOT built: bot programs fail cleanly with
+E4001. SwiftDisc 2.5.0 is the
 chosen bot library (actor `DiscordClient`, `SlashCommandRouter`,
 `ViewManager`, `Collectors`, typed `Codable` models, URLSession default
 transport, `SwiftDiscAHCTransport` for Linux proxy support), re-checked

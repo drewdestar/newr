@@ -979,3 +979,79 @@ jobs:
       # now (compare-only; regeneration needs --bless, never by hand).
       - name: Golden comparison (Dart)
         run: python -m unittest tests.test_goldens.TestGoldensDart -v
+
+  # M9a: the Swift emitter job. One job per target; a failure here
+  # never blocks the other targets' jobs, and vice versa.
+  # Swift 6.2 is the pinned toolchain (the runtime was verified
+  # against it). The runtime core landed in M9a - db and http
+  # still land in M9b, so those programs SKIP in conformance and
+  # bot programs fail cleanly with E4001. Python is still needed -
+  # the compiler itself is Python, and the full suite includes the
+  # Python emitter tests too.
+  swift-emitter:
+    name: swift emitter (${{ matrix.os }}, Swift 6.2)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Swift 6.2
+        uses: swift-actions/setup-swift@v2
+        with:
+          swift-version: "6.2"
+
+      # discord.py + aiosqlite are needed for the Python bot
+      # emitter round-trip tests (tests/test_emitter_bot.py) that
+      # the full suite includes.
+      - name: Install discord.py + aiosqlite
+        run: python -m pip install "discord.py==2.7.1" aiosqlite
+
+      - name: Full test suite (incl. Swift emitter, goldens, conformance)
+        run: python -m unittest discover -s tests
+
+      # The conformance harness builds every ok program with
+      # `--target swift`, compiles the emitted Swift with swiftc
+      # next to the runtime, runs it, and requires a PASS verdict
+      # from each (mod_db + the http pair SKIP until M9b).
+      - name: Conformance corpus (Swift)
+        run: python conformance/run.py --target swift
+
+      # Build the non-bot, non-db examples, compile the emitted
+      # Swift together with the runtime, and run them. `newr build`
+      # writes the runtime next to the emitted file, so swiftc
+      # takes both files with -parse-as-library. The db example
+      # (todo) cannot compile yet - the db runtime lands in M9b.
+      # Bot programs fail cleanly with E4001 (the Swift bot
+      # emitter is not built yet) - that failure is asserted,
+      # not hidden.
+      - name: Build + run the examples (Swift)
+        shell: bash
+        run: |
+          python newr build --target swift examples/hello.newr -o hello_out.swift
+          swiftc -parse-as-library hello_out.swift newr_rt.swift -o hello_out
+          ./hello_out
+          python newr build --target swift examples/shop_items.newr -o shop_items_out.swift
+          swiftc -parse-as-library shop_items_out.swift newr_rt.swift -o shop_items_out
+          ./shop_items_out
+          python newr build --target swift examples/hello_ui.newr -o hello_ui_out.swift
+          swiftc -parse-as-library hello_ui_out.swift newr_rt.swift -o hello_ui_out
+          ./hello_ui_out
+          if python newr build --target swift examples/hello_bot.newr -o bot_out.swift 2>&1 | grep -q "E4001"; then
+            echo "hello_bot: E4001 clean failure (expected, bot emitter not built yet)"
+          else
+            echo "::error::hello_bot did not fail cleanly with E4001"
+            exit 1
+          fi
+
+      # The M9a goldens must match what the emitter produces right
+      # now (compare-only; regeneration needs --bless, never by hand).
+      - name: Golden comparison (Swift)
+        run: python -m unittest tests.test_goldens.TestGoldensSwift -v

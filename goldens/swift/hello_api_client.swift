@@ -10,24 +10,30 @@ var created: HttpResponse! = nil
 var echoed: Todo! = nil
 
 
-struct Todo: Equatable, CustomStringConvertible {
+struct Todo: Equatable, Hashable, CustomStringConvertible {
   let id: Int64
   let title: String
   let done: Bool
   static func == (lhs: Todo, rhs: Todo) -> Bool {
     return lhs.id == rhs.id && lhs.title == rhs.title && lhs.done == rhs.done
   }
+  func hash(into hasher: inout Hasher) {
+    hasher.combine(NewrRt.structHash(id, title, done))
+  }
   var description: String {
     return "Todo(id: \(NewrRt.toStr(id)), title: \(NewrRt.toStr(title)), done: \(NewrRt.toStr(done)))"
   }
 }
 
-struct HttpResponse: Equatable, CustomStringConvertible {
+struct HttpResponse: Equatable, Hashable, CustomStringConvertible {
   let status: Int64
   let headers: NewrRt.Dict<String>
   let body: String
   static func == (lhs: HttpResponse, rhs: HttpResponse) -> Bool {
     return lhs.status == rhs.status && NewrRt.eq(lhs.headers, rhs.headers) && lhs.body == rhs.body
+  }
+  func hash(into hasher: inout Hasher) {
+    hasher.combine(NewrRt.structHash(status, headers, body))
   }
   var description: String {
     return "HttpResponse(status: \(NewrRt.toStr(status)), headers: \(NewrRt.toStr(headers)), body: \(NewrRt.toStr(body)))"
@@ -38,16 +44,16 @@ struct HttpResponse: Equatable, CustomStringConvertible {
 struct Hello_api_client {
   static func main() {
     do {
-      resp = (try NewrRt.httpGet("http://127.0.0.1:8080/todos", 10, nil, ["struct", { (vals: [Any?]) -> HttpResponse in HttpResponse(status: vals[0] as! Int64, headers: vals[1] as! NewrRt.Dict<String>, body: vals[2] as! String) }, [["status", "int"], ["headers", ["dict", "str"]], ["body", "str"]]]) as! HttpResponse)
-      todos = (try NewrRt.jsonDecode(resp.body, ["list", ["struct", { (vals: [Any?]) -> Todo in Todo(id: vals[0] as! Int64, title: vals[1] as! String, done: vals[2] as! Bool) }, [["id", "int"], ["title", "str"], ["done", "bool"]]]]) as! [Todo])
+      resp = (try NewrRt.httpGet("http://127.0.0.1:8080/todos", 10, nil, ["struct", { (vals: [Any?]) -> Any? in HttpResponse(status: vals[0] as! Int64, headers: vals[1] as! NewrRt.Dict<String>, body: vals[2] as! String) }, [["status", "int"], ["headers", ["dict", "str"]], ["body", "str"]]]) as! HttpResponse)
+      todos = (try NewrRt.jsonDecode(resp.body, ["list", ["struct", { (vals: [Any?]) -> Any? in Todo(id: vals[0] as! Int64, title: vals[1] as! String, done: vals[2] as! Bool) }, [["id", "int"], ["title", "str"], ["done", "bool"]]]]) as! [Todo])
       print("todos:")
       for todo in todos {
         print(todo.title)
       }
       fresh = Todo(id: 3, title: "baca buku", done: false)
-      created = (try NewrRt.httpPost("http://127.0.0.1:8080/todos", try NewrRt.jsonEncode(fresh, ["struct", { (vals: [Any?]) -> Todo in Todo(id: vals[0] as! Int64, title: vals[1] as! String, done: vals[2] as! Bool) }, [["id", "int"], ["title", "str"], ["done", "bool"]]]), 10, nil, ["struct", { (vals: [Any?]) -> HttpResponse in HttpResponse(status: vals[0] as! Int64, headers: vals[1] as! NewrRt.Dict<String>, body: vals[2] as! String) }, [["status", "int"], ["headers", ["dict", "str"]], ["body", "str"]]]) as! HttpResponse)
+      created = (try NewrRt.httpPost("http://127.0.0.1:8080/todos", try NewrRt.jsonEncode(fresh, ["struct", { (vals: [Any?]) -> Any? in Todo(id: vals[0] as! Int64, title: vals[1] as! String, done: vals[2] as! Bool) }, [["id", "int"], ["title", "str"], ["done", "bool"]]]), 10, nil, ["struct", { (vals: [Any?]) -> Any? in HttpResponse(status: vals[0] as! Int64, headers: vals[1] as! NewrRt.Dict<String>, body: vals[2] as! String) }, [["status", "int"], ["headers", ["dict", "str"]], ["body", "str"]]]) as! HttpResponse)
       NewrRt.print(created.status)
-      echoed = (try NewrRt.jsonDecode(created.body, ["struct", { (vals: [Any?]) -> Todo in Todo(id: vals[0] as! Int64, title: vals[1] as! String, done: vals[2] as! Bool) }, [["id", "int"], ["title", "str"], ["done", "bool"]]]) as! Todo)
+      echoed = (try NewrRt.jsonDecode(created.body, ["struct", { (vals: [Any?]) -> Any? in Todo(id: vals[0] as! Int64, title: vals[1] as! String, done: vals[2] as! Bool) }, [["id", "int"], ["title", "str"], ["done", "bool"]]]) as! Todo)
       print("created:")
       print(echoed.title)
     } catch {

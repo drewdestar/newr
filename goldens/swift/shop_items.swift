@@ -3,7 +3,7 @@
 
 import Foundation
 
-func price_of(item: String) throws -> Int64 {
+func price_of(_ item: String) throws -> Int64 {
   if item == "brick" {
     return 118
   }

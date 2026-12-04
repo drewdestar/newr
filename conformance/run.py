@@ -117,9 +117,11 @@ DART = _which("dart", path=str(_DART_HOME / "dart-sdk" / "bin")) \
 # Toolchain (Swift): swiftc lives in /usr/bin on macOS (Xcode
 # Command Line Tools) or in the Swift.org toolchain's usr/bin on
 # Linux; otherwise the PATH. Swift 6.2 is installed on this VM
-# at ~/swift (1 Dec 2026), so Swift execution is possible for
-# programs that do not need the runtime; execution is still
-# emit-only until the runtime lands (see _swift_emit_only).
+# at ~/swift (1 Dec 2026). The Swift runtime core landed in M9a
+# (Dec 2026), so Swift programs execute - except mod_db and the
+# http pair, whose runtime (db/http) lands in M9b and which are
+# explicit skips until then (see _swift_emit_only and the skips
+# in run_conformance / _run_http_pair).
 SWIFTC = _which("swiftc")
 
 
@@ -129,7 +131,9 @@ def _swift_emit_only() -> str | None:
     swiftc is missing (no Swift toolchain on this machine). In
     emit-only mode the runner still builds every program - an
     emitter regression fails the run - but it does not compile or
-    execute anything."""
+    execute anything. (Since M9a the runtime file exists, so this
+    only fires when swiftc is missing; the db/http programs are
+    skipped separately - see run_conformance / _run_http_pair.)"""
     if not (ROOT / "compiler" / "newr_rt.swift").exists():
         return "no Swift runtime (compiler/newr_rt.swift missing)"
     if SWIFTC is None:
@@ -822,6 +826,14 @@ def _run_http_pair(target: str) -> int:
             print(f"ok {_PAIR_SERVER}.newr (pair, emit only - {reason})")
             print(f"ok {_PAIR_CLIENT}.newr (pair, emit only - {reason})")
             return 0
+        # The Swift http runtime (httpGet/httpRoute/...) lands in
+        # M9b; the pair cannot compile until then, so it is an
+        # explicit skip, not a failure.
+        print(f"SKIP {_PAIR_SERVER}.newr (pair): Swift http runtime "
+              "not built yet (M9b)")
+        print(f"SKIP {_PAIR_CLIENT}.newr (pair): Swift http runtime "
+              "not built yet (M9b)")
+        return 0
     rt_src = _RT_SRC[target]
     rt_copy = _RT_COPY[target]
     rt_text = (ROOT / "compiler" / rt_src).read_text(encoding="utf-8")
@@ -950,6 +962,13 @@ def run_conformance(target: str = "py", only: str | None = None) -> int:
                 # raised on an emitter failure); execution is
                 # unavailable, so the program counts as emit-only.
                 print(f"ok {path.name} (emit only - {reason})")
+                continue
+            if path.stem == "mod_db":
+                # The Swift db runtime (dbOpen/dbExec/...) lands
+                # in M9b; the program cannot compile until then,
+                # so it is an explicit skip, not a failure.
+                print(f"SKIP {path.name}: Swift db runtime not "
+                      "built yet (M9b)")
                 continue
         with _tempdir() as d:
             for name, text in files.items():

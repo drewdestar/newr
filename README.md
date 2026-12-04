@@ -58,7 +58,7 @@ One front end serves every target. The lexer, parser, resolver, and checker run 
 | Rust | serenity 0.12.5, poise 0.7.1 | Done in M5 |
 | Kotlin | Kord 0.18.1 | Done in M5 |
 | Dart | nyxx 6.9.1 | Done in M5 |
-| Swift | — | Core emitter done (PR #11); no runtime yet, emit-only; bot programs not yet supported |
+| Swift | — | Runtime core landed (M9a); conformance 98/101 executed, 0 failures (db + http pair skip until M9b); bot programs not yet supported |
 
 ## The language, briefly
 
@@ -74,7 +74,7 @@ See [SPEC.md](SPEC.md) for the full specification.
 Numbers from the M9 verification (suite, conformance):
 
 - Full suite: 1576 tests, passing in system Python.
-- Conformance: 101/101 on each of the seven targets that execute programs (py, js, java, cs, rs, kt, dart). Swift is emit-only for now: all 101 programs emit, but none run yet, because the Swift runtime (`compiler/newr_rt.swift`) is not built.
+- Conformance: 101/101 on each of the seven targets that execute programs (py, js, java, cs, rs, kt, dart). Swift executes 98/101 with 0 failures (mod_db + the http pair skip until the db/http runtime lands in M9b).
 
 ## Usage
 
@@ -128,7 +128,7 @@ Planned alongside the PyPI release: a pipx install, GitHub Releases, and a Power
 - M6: the toolchain, `newr fmt` (canonical formatting), `newr init` (project scaffold + `newr.json`), `newr test` (test functions and test blocks), `newr fix` (safe E3001 renames), `newr docs` (generated docs from `///` comments). Suite 1209/1209, conformance 79/79 on all seven targets. Version 0.2.0.
 - M7: run anywhere — standalone one-file binary (PyInstaller, built by CI on Linux, macOS and Windows), single-file zipapp, and the browser playground proven with the real compiler. Design and proof in docs/run-anywhere.md.
 - M8: full-stack — `db` (SQLite), `http` (server + fetch), `json`, and `ui` modules on all seven targets; `newr.json` manifest keys and `newr build --app` packaging; the five-file shop app (shared types, view, backend, js frontend, py frontend). Suite 1536/1536, conformance 101/101 on all seven targets.
-- M9: fix round — emitter bugs (rs, cs, kt, dart), imported `pub const`, qualified types (`module.Type`), per-thread SQLite connections on py; the CI workflow fix that turned the matrix green. Swift lands as the eighth target (PR #11, core emitter; no runtime yet, so Swift programs emit but don't run; bot programs not yet supported).
+- M9: fix round — emitter bugs (rs, cs, kt, dart), imported `pub const`, qualified types (`module.Type`), per-thread SQLite connections on py; the CI workflow fix that turned the matrix green. Swift lands as the eighth target (PR #11, core emitter); the Swift runtime core lands in M9a (98/101 conformance executed, 0 failures; db + http pair skip until M9b; bot programs not yet supported).
 
 Verification runs in CI on every pull request.
 
